@@ -34,6 +34,7 @@ enum Mole {
     /// Environment for every Mole run: a predictable PATH and no inherited terminal quirks.
     static func environment(tty: Bool) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        if (env["USER"] ?? "").isEmpty { env["USER"] = NSUserName() }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         env["LANG"] = "en_US.UTF-8"
         env["LC_ALL"] = "en_US.UTF-8"

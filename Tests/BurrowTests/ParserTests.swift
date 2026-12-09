@@ -440,4 +440,204 @@ struct LeftoverTests {
         // Cut off before the summary: not a whole result.
         #expect(!PurgeReport.parse("→ [DRY RUN] ~/PROJECTS/app/node_modules, 1.20GB").complete)
     }
+
+    @Test func v176CleanAndOptimizeDryRun() {
+        let clean = """
+        Clean Your Mac
+        ○ DRY RUN MODE, Preview only, no deletions
+        ◎ System caches need sudo, run sudo -v && mo clean --dry-run for full preview
+        ⚙ Apple Silicon | Free space: 191.04GB
+        ⚙ Whitelist: 28 core patterns active
+        ➤ User essentials
+          ○ User app cache · 66KB dry
+          ○ User app logs · 33KB dry
+        ➤ Time Machine
+          ⊙ Time Machine local snapshots · 3 · macOS removes them when space runs low
+        ======================================================================
+        Dry run complete - no changes made
+        Potential space: 1.81GB+ · 6 items
+        Detailed file list: ~/.config/mole/clean-list.txt
+        ======================================================================
+        """
+        let r = SectionReport.parse(clean)
+        #expect(r.sections.map(\.title) == ["User essentials", "Time Machine"])
+        #expect(r.sections[0].items.map(\.kind) == [.action, .action])
+        #expect(r.sections[0].items[0].name == "User app cache" && r.sections[0].items[0].bytes == 66_000)
+        #expect(r.sections[1].items[0].kind == .info && r.sections[1].items[0].bytes == nil)
+        #expect(r.notes == ["System caches need sudo, run sudo -v && mo clean --dry-run for full preview"])
+        #expect(r.potential == 1_810_000_000 && r.potentialIsLowerBound)
+        #expect(r.itemCount == 6 && r.categoryCount == nil)
+        #expect(r.tally == "6 items")
+        #expect(r.complete)
+
+        let opt = SectionReport.parse("""
+        Optimize
+        ○ DRY RUN MODE, No files will be modified
+        ➤ Finder Cache Refresh
+          ○ QuickLook thumbnails refreshed
+        ➤ Spotlight Orphan Rules
+          ◎ Failed to inspect Spotlight search rules
+        """)
+        #expect(opt.notes.isEmpty)
+        #expect(opt.sections[0].items[0].kind == .action && opt.sections[0].items[0].name == "QuickLook thumbnails refreshed")
+        #expect(opt.sections[1].items[0].kind == .skipped)
+        #expect(!opt.complete)
+    }
+
+    @Test func v176RunProgressAndKeepDataFlag() {
+        // Uninstall default (Trash) & V1.76.0 formatting: "·" separator, "Personal data ... press D to choose:",
+        // closing "Removed 1 app · 2.66GB", clean closing "Removed: 1.50GB · 42 items", and slim "○" unselected rows.
+        let cleanDone = RunProgress.parse(lines: ["➤ User essentials", "✓ User app cache · 12 items, 1.20GB",
+                                                  "Removed: 1.50GB · 42 items"], live: "")
+        #expect(cleanDone.freed == 1_500_000_000)
+
+        let reviewKeep = TerminalText.lines("""
+            ○ DRY RUN MODE, No app files or settings will be modified
+            ◎ Matched 1 app(s):
+            1. MoleTestDummy  4KB  |  Last: Today
+            Files to be removed:
+            ◎ MoleTestDummy · 37KB
+              ✓ ~/Applications/MoleTestDummy.app · 4KB
+              ✓ ~/Library/Caches/com.example.moletestdummy · 33KB
+            Personal data kept, press D to choose:
+              ⊙ ~/Library/Application Support/com.example.moletestdummy
+            """)
+        let askKeep = RunProgress.parse(lines: reviewKeep, live: "➤ Remove 1 app, 37KB  Enter confirm, ESC cancel: ")
+        #expect(askKeep.dryRun)
+        #expect(askKeep.planned.map(\.name) == ["MoleTestDummy"] && askKeep.planned[0].bytes == 37_000)
+        #expect(askKeep.review.map(\.name) == ["MoleTestDummy.app", "com.example.moletestdummy"])
+        #expect(askKeep.review.map(\.bytes) == [4_000, 33_000])
+        #expect(askKeep.promptBytes == 37_000)
+
+        let doneKeep = RunProgress.parse(lines: reviewKeep + [
+            "➤ Remove 1 app, 37KB  Enter confirm, ESC cancel:",
+            "Would remove 1 app · 37KB: MoleTestDummy",
+        ], live: "")
+        #expect(doneKeep.dryRun && doneKeep.review.count == 2)
+        #expect(doneKeep.summaryBytes == 37_000 && doneKeep.freed == 37_000)
+
+        let reviewWithData = TerminalText.lines("""
+            ◎ Matched 1 app(s):
+            1. Firefox  200MB  |  Last: 1d ago
+            Files to be removed:
+            ◎ Firefox [Brew] · 210MB
+              ✓ /Applications/Firefox.app · 210MB
+            Personal data to remove, press D to choose:
+              ✓ ~/Library/Application Support/Firefox · 15MB
+            """)
+        let withData = RunProgress.parse(lines: reviewWithData + ["Removed 1 app · 225MB: Firefox"], live: "")
+        #expect(withData.review.map(\.section) == ["Firefox", "Personal data"])
+        #expect(withData.review[1].bytes == 15_000_000)
+        #expect(withData.freed == 225_000_000 && withData.steps.map(\.name) == ["Firefox"])
+
+        // Slim unselected rows ("○") must not become steps or planned items.
+        let slim = [
+            "○ Steam                4.9MB",
+            "○ Discord              12.0MB",
+            "Apps to slim:",
+            "◎ Google Chrome · 576.3MB",
+            "✓ [1/1] Google Chrome · 576.3MB",
+            "Slimmed 1 app, freed 576.3MB: Google Chrome",
+        ]
+        let slimParsed = RunProgress.parse(lines: slim, live: "")
+        #expect(slimParsed.planned.map(\.name) == ["Google Chrome"] && slimParsed.planned[0].bytes == 576_300_000)
+        #expect(slimParsed.steps.map(\.name) == ["Google Chrome"])
+        #expect(slimParsed.freed == 576_300_000)
+
+        // UninstallPage must explicitly pass --keep-data when Personal data too is off (V1.76.0 defaults to own).
+        #expect(UninstallPage.uninstallFlags(withData: false, permanent: false) == ["--keep-data"])
+        #expect(UninstallPage.uninstallFlags(withData: false, permanent: true) == ["--keep-data", "--permanent"])
+        #expect(UninstallPage.uninstallFlags(withData: true, permanent: false) == ["--with-data"])
+        #expect(UninstallPage.uninstallFlags(withData: true, permanent: true) == ["--with-data", "--permanent"])
+    }
+
+    @Test func realIsolatedMoleV176OutputsParseCleanly() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("burrow-mole-iso-\(UUID().uuidString)")
+        let cacheDir = tmp.appendingPathComponent("Library/Caches/com.example.burrowtest")
+        let projectDir = tmp.appendingPathComponent("Projects/demo/node_modules/pkg")
+        let configDir = tmp.appendingPathComponent(".config/mole")
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        try Data(repeating: 0x41, count: 65_536).write(to: cacheDir.appendingPathComponent("cache.bin"))
+        let demoDir = tmp.appendingPathComponent("Projects/demo")
+        let nodeModulesDir = demoDir.appendingPathComponent("node_modules")
+        let indexFile = projectDir.appendingPathComponent("index.js")
+        let pkgFile = demoDir.appendingPathComponent("package.json")
+        let lockFile = demoDir.appendingPathComponent("package-lock.json")
+        let markerFile = nodeModulesDir.appendingPathComponent(".package-lock.json")
+        try Data(repeating: 0x42, count: 16_384).write(to: indexFile)
+        try "{\"name\":\"demo\"}\n".write(to: pkgFile, atomically: true, encoding: .utf8)
+        try "{}\n".write(to: lockFile, atomically: true, encoding: .utf8)
+        try "{}\n".write(to: markerFile, atomically: true, encoding: .utf8)
+        let old = [FileAttributeKey.modificationDate: Date(timeIntervalSinceNow: -10 * 86_400)]
+        let markerDate = [FileAttributeKey.modificationDate: Date(timeIntervalSinceNow: -9 * 86_400)]
+        for url in [indexFile, pkgFile, lockFile, projectDir, nodeModulesDir, demoDir] {
+            try FileManager.default.setAttributes(old, ofItemAtPath: url.path)
+        }
+        try FileManager.default.setAttributes(markerDate, ofItemAtPath: markerFile.path)
+        try "\(tmp.path)/Projects\n".write(to: configDir.appendingPathComponent("purge_paths"), atomically: true, encoding: .utf8)
+
+        func runMole(_ args: [String]) throws -> (code: Int32, out: String) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: Mole.executable)
+            p.arguments = args
+            var env = Mole.environment(tty: false)
+            env["HOME"] = tmp.path
+            env["MOLE_LSREGISTER_PATH"] = ""
+            p.environment = env
+            p.currentDirectoryURL = tmp
+            let out = Pipe(), err = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            p.standardInput = FileHandle.nullDevice
+            try p.run()
+            let errData = err.fileHandleForReading.readDataToEndOfFile()
+            let outData = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(decoding: outData + errData, as: UTF8.self))
+        }
+
+        #expect(!(Mole.environment(tty: false)["USER"] ?? "").isEmpty)
+        #expect(!(Mole.environment(tty: true)["USER"] ?? "").isEmpty)
+
+        let ver = try runMole(["--version"])
+        #expect(ver.code == 0 && ver.out.contains("Mole version 1.76.0"))
+
+        let clean = try runMole(["clean", "--dry-run"])
+        #expect(clean.code == 0)
+        let cleanReport = SectionReport.parse(clean.out)
+        #expect(cleanReport.sections.contains { $0.title == "User essentials" })
+        #expect(cleanReport.sections.flatMap(\.items).contains { $0.kind == .action && $0.name == "User app cache" })
+        #expect(cleanReport.total > 0 && (cleanReport.itemCount ?? 0) > 0)
+
+        let opt = try runMole(["optimize", "--dry-run"])
+        // Mole V1.76.0 optimize exits 1 if any single check (e.g. missing Spotlight plist in temp HOME) fails after printing the summary.
+        #expect(opt.code == 0 || opt.code == 1)
+        let optReport = SectionReport.parse(opt.out)
+        #expect(optReport.complete && !optReport.sections.isEmpty && !optReport.summary.isEmpty)
+        #expect(optReport.sections.flatMap(\.items).contains { $0.kind == .action })
+
+        let purge = try runMole(["purge", "--dry-run"])
+        #expect(purge.code == 0 || purge.code == 1)
+        let purgeReport = PurgeReport.parse(purge.out)
+        #expect(purgeReport.complete)
+        #expect(purgeReport.artifacts.contains { $0.path.hasSuffix("/Projects/demo/node_modules") })
+
+        let analyze = try runMole(["analyze", "--json", tmp.path])
+        #expect(analyze.code == 0)
+        let analyzeDecoded = try Mole.decode(AnalyzeResult.self, from: Data(analyze.out.utf8))
+        #expect(analyzeDecoded.path == tmp.path && !(analyzeDecoded.entries ?? []).isEmpty)
+
+        let status = try runMole(["status", "--json"])
+        #expect(status.code == 0)
+        let statusDecoded = try Mole.decode(SystemStatus.self, from: Data(status.out.utf8))
+        #expect(statusDecoded.rootDisk != nil)
+
+        let history = try runMole(["history", "--json", "--limit", "10"])
+        #expect(history.code == 0)
+        _ = try Mole.decode(HistoryResult.self, from: Data(history.out.utf8))
+    }
 }

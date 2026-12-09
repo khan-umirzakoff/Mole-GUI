@@ -124,4 +124,4 @@ replace that folder with a newer Mole release's `libexec` contents.
 
 GPL-3.0, the same as Mole. Mole © tw93 and contributors; source at
 [github.com/tw93/Mole](https://github.com/tw93/Mole) (the bundled `analyze-go` and `status-go`
-binaries are built from that source, tag `V1.65.0`).
+binaries are built from that source, tag `V1.76.0`).
