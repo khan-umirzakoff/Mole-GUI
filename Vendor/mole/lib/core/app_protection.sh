@@ -30,6 +30,33 @@ fi
 # shellcheck source=lib/core/app_protection_data.sh
 source "$_MOLE_CORE_DIR/app_protection_data.sh"
 
+# Each protected list joined once into an @(a|b|...) alternation. Clean
+# checks every candidate against about 480 patterns; one [[ == ]] on the
+# alternation runs that loop in bash's matcher instead of in shell code.
+# [[ == ]] reads @(...) without the extglob option. The patterns contain no
+# |, ( or ), so the alternation matches exactly what each pattern would.
+_MOLE_DATA_PROTECTED_GLOB=""
+_MOLE_CLEAN_PROTECTED_GLOB=""
+_mole_build_protected_globs() {
+    local IFS='|'
+    _MOLE_DATA_PROTECTED_GLOB="@(${DATA_PROTECTED_BUNDLES[*]})"
+    _MOLE_CLEAN_PROTECTED_GLOB="@(${SYSTEM_CRITICAL_BUNDLES[*]}|${DATA_PROTECTED_BUNDLES[*]})"
+}
+_mole_build_protected_globs
+
+# True when $1 matches the alternation $2. Bash 3.2 matches in wide
+# characters under a UTF-8 locale, which for this pattern costs about 1 MiB
+# of peak memory; the patterns are ASCII, so the C locale's byte matching
+# gives the same answer. A caller with nocasematch keeps its own locale,
+# because case folding of non-ASCII letters depends on it.
+_mole_matches_protected_glob() {
+    local value="$1"
+    local alternation="$2"
+    shopt -q nocasematch || local LC_ALL=C
+    # shellcheck disable=SC2053 # unquoted RHS is the glob alternation
+    [[ "$value" == $alternation ]]
+}
+
 # Return 0 when Xcode/build tooling is active, 1 after reliable no-match
 # results, and 2 when process ownership cannot be established.
 xcode_build_tooling_process_state() {
@@ -221,25 +248,13 @@ should_protect_data() {
             ;;
         com.tencent.* | com.sogou.* | com.baidu.* | com.googlecode.* | im.rime.*)
             # These might have wildcards, check detailed list
-            for pattern in "${DATA_PROTECTED_BUNDLES[@]}"; do
-                # shellcheck disable=SC2053 # unquoted RHS is the glob, as in bundle_matches_pattern
-                if [[ -n "$pattern" && "$bundle_id" == $pattern ]]; then
-                    return 0
-                fi
-            done
-            return 1
+            _mole_matches_protected_glob "$bundle_id" "$_MOLE_DATA_PROTECTED_GLOB"
+            return
             ;;
     esac
 
     # Fallback: check against the full DATA_PROTECTED_BUNDLES list
-    for pattern in "${DATA_PROTECTED_BUNDLES[@]}"; do
-        # shellcheck disable=SC2053 # unquoted RHS is the glob, as in bundle_matches_pattern
-        if [[ -n "$pattern" && "$bundle_id" == $pattern ]]; then
-            return 0
-        fi
-    done
-
-    return 1
+    _mole_matches_protected_glob "$bundle_id" "$_MOLE_DATA_PROTECTED_GLOB"
 }
 
 # Endpoint security / EDR / MDM agents (CrowdStrike Falcon, SentinelOne, ESET,
@@ -324,22 +339,51 @@ holds_compiled_model_cache() {
     return 1
 }
 
+# Lowercased HOME with redundant `//` and `/./` folded the way paths are
+# before they are compared, so a HOME spelled `/Users/x//` still anchors every
+# home-relative arm. Memoized on the HOME value: should_protect_path runs once
+# per candidate in hot loops, and this keeps it fork-free.
+_MOLE_LOWER_HOME_KEY=""
+_MOLE_LOWER_HOME_VALUE=""
+_MOLE_LOWER_HOME_SET=false
+_mole_lower_home() {
+    if [[ "$_MOLE_LOWER_HOME_SET" != true || "$_MOLE_LOWER_HOME_KEY" != "${HOME:-}" ]]; then
+        local _home="${HOME:-}" _slash="/" _double_slash="//"
+        while [[ "$_home" == *"$_double_slash"* ]]; do
+            _home="${_home//$_double_slash/$_slash}"
+        done
+        while [[ "$_home" == *"/./"* ]]; do
+            _home="${_home//\/\.\//$_slash}"
+        done
+        while [[ "$_home" == */. ]]; do
+            _home="${_home%/.}"
+        done
+        _home="${_home%/}"
+        mole_ascii_lowercase _MOLE_LOWER_HOME_VALUE "$_home"
+        _MOLE_LOWER_HOME_KEY="${HOME:-}"
+        _MOLE_LOWER_HOME_SET=true
+    fi
+    printf -v "$1" '%s' "$_MOLE_LOWER_HOME_VALUE"
+}
+
 # Shared XDG and user-local roots contain state owned by many unrelated tools.
 # App display names such as "Local", "Config", or "Cache" can spell these
 # roots with different casing, which still resolves to the same directory on a
 # default case-insensitive APFS volume. Protect the shared roots themselves but
 # not app-specific children such as ~/.config/zed or ~/.local/share/firefox.
 _mole_is_shared_home_state_root() {
-    local path="${1%/}"
-    case "$path" in
-        "$HOME"/.[Cc][Aa][Cc][Hh][Ee] | \
-            "$HOME"/.[Cc][Oo][Nn][Ff][Ii][Gg] | \
-            "$HOME"/.[Ll][Oo][Cc][Aa][Ll] | \
-            "$HOME"/.[Ll][Oo][Cc][Aa][Ll]/[Bb][Ii][Nn] | \
-            "$HOME"/.[Ll][Oo][Cc][Aa][Ll]/[Ll][Ii][Bb] | \
-            "$HOME"/.[Ll][Oo][Cc][Aa][Ll]/[Ss][Hh][Aa][Rr][Ee] | \
-            "$HOME"/.[Ll][Oo][Cc][Aa][Ll]/[Ss][Tt][Aa][Tt][Ee] | \
-            "$HOME/Library/Unity" | "$HOME/Library/Application Support/Epic")
+    local lower_path="" lower_home=""
+    mole_ascii_lowercase lower_path "${1%/}"
+    _mole_lower_home lower_home
+    case "$lower_path" in
+        "$lower_home"/.cache | \
+            "$lower_home"/.config | \
+            "$lower_home"/.local | \
+            "$lower_home"/.local/bin | \
+            "$lower_home"/.local/lib | \
+            "$lower_home"/.local/share | \
+            "$lower_home"/.local/state | \
+            "$lower_home/library/unity" | "$lower_home/library/application support/epic")
             return 0
             ;;
     esac
@@ -348,15 +392,17 @@ _mole_is_shared_home_state_root() {
 
 # Steam keeps the user's whole game library (steamapps/common) and per-account
 # userdata under this one root, so an uninstall must never offer the root or
-# anything inside it, whichever app is being removed. Exact root only: the
-# character classes cover the case-insensitive spellings of the same directory,
+# anything inside it, whichever app is being removed. Exact root only: ASCII
+# lowercasing covers case-insensitive APFS spellings of the same directory,
 # not similarly named siblings. mo clean still reaches the rebuildable caches
 # inside it, so callers apply this in uninstall mode only.
 _mole_is_steam_library_path() {
-    local path="${1%/}"
-    case "$path" in
-        "$HOME"/[Ll][Ii][Bb][Rr][Aa][Rr][Yy]/[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]\ [Ss][Uu][Pp][Pp][Oo][Rr][Tt]/[Ss][Tt][Ee][Aa][Mm] | \
-            "$HOME"/[Ll][Ii][Bb][Rr][Aa][Rr][Yy]/[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]\ [Ss][Uu][Pp][Pp][Oo][Rr][Tt]/[Ss][Tt][Ee][Aa][Mm]/*)
+    local lower_path="" lower_home=""
+    mole_ascii_lowercase lower_path "${1%/}"
+    _mole_lower_home lower_home
+    case "$lower_path" in
+        "$lower_home/library/application support/steam" | \
+            "$lower_home/library/application support/steam/"*)
             return 0
             ;;
     esac
@@ -392,25 +438,72 @@ should_protect_path() {
     local path="$1"
     [[ -z "$path" ]] && return 1
 
-    # Local database/session state and recovery copies are not rebuildable caches.
+    # Normalize redundant slashes / dot components and lowercase once so APFS
+    # case-folding or unnormalized callers cannot bypass path-policy arms.
+    local norm_path="$path"
+    if [[ "$norm_path" == *"//"* ]]; then
+        local _slash="/" _double_slash="//"
+        while [[ "$norm_path" == *"$_double_slash"* ]]; do
+            norm_path="${norm_path//$_double_slash/$_slash}"
+        done
+    fi
+    if [[ "$norm_path" == *"/./"* || "$norm_path" == */. ]]; then
+        local _slash="/"
+        while [[ "$norm_path" == *"/./"* ]]; do
+            norm_path="${norm_path//\/\.\//$_slash}"
+        done
+        while [[ "$norm_path" == */. ]]; do
+            norm_path="${norm_path%/.}"
+            [[ -n "$norm_path" ]] || norm_path="/"
+        done
+    fi
+    local lower_path="" lower_home=""
+    mole_ascii_lowercase lower_path "${norm_path%/}"
+    [[ -n "$lower_path" ]] || lower_path="/"
+    _mole_lower_home lower_home
+
+    # Credential stores never belong in any automated cleanup or uninstall sweep.
+    case "$lower_path" in
+        */.ssh | */.ssh/* | */.gnupg | */.gnupg/* | */.aws | */.aws/*)
+            return 0
+            ;;
+    esac
+
+    # Local database/session state, installed dependencies and recovery copies are not rebuildable caches.
     # Explicit uninstall retains its separate reviewed-data policy.
     if [[ "${MOLE_UNINSTALL_MODE:-0}" != "1" ]]; then
-        case "$path" in
-            "$HOME/.prometheus/data" | "$HOME/.prometheus/data/"* | \
-                "$HOME/.jupyter/runtime" | "$HOME/.jupyter/runtime/"* | \
-                "$HOME/.gitconfig.lock" | "$HOME/.gitconfig.bak"* | \
-                "$HOME/.config/fish/fish_history.bak"* | \
-                "$HOME/.bash_history.bak"* | "$HOME/.zsh_history.bak"*)
+        case "$lower_path" in
+            "$lower_home/.prometheus/data" | "$lower_home/.prometheus/data/"* | \
+                "$lower_home/.jupyter/runtime" | "$lower_home/.jupyter/runtime/"* | \
+                "$lower_home/.yarn/berry/cache" | "$lower_home/.yarn/berry/cache/"* | \
+                "$lower_home/.gitconfig.lock" | "$lower_home/.gitconfig.bak"* | \
+                "$lower_home/.config/fish/fish_history.bak"* | \
+                "$lower_home/.bash_history.bak"* | "$lower_home/.zsh_history.bak"*)
+                return 0
+                ;;
+            # Chromium extension storage: settings, state, declarative rules and
+            # the MV3 service worker scripts. Mole Mac once offered Service
+            # Worker/ScriptCache and broke MV3 extensions. No rule lists these;
+            # this keeps a future glob from reaching them (Mole CLI (Windows)
+            # e4e29c99). Service Worker/CacheStorage stays cleanable.
+            */"local extension settings" | */"local extension settings/"* | \
+                */"sync extension settings" | */"sync extension settings/"* | \
+                */"managed extension settings" | */"managed extension settings/"* | \
+                */"extension state" | */"extension state/"* | \
+                */"extension rules" | */"extension rules/"* | \
+                */"extension scripts" | */"extension scripts/"* | \
+                */"service worker/scriptcache" | */"service worker/scriptcache/"* | \
+                */"service worker/database" | */"service worker/database/"*)
                 return 0
                 ;;
         esac
     fi
 
-    if _mole_is_shared_home_state_root "$path"; then
+    if _mole_is_shared_home_state_root "$norm_path"; then
         return 0
     fi
 
-    if [[ "${MOLE_UNINSTALL_MODE:-0}" == "1" ]] && _mole_is_steam_library_path "$path"; then
+    if [[ "${MOLE_UNINSTALL_MODE:-0}" == "1" ]] && _mole_is_steam_library_path "$norm_path"; then
         return 0
     fi
 
@@ -420,39 +513,55 @@ should_protect_path() {
     # Codex Desktop keeps durable state under Application Support, but these
     # exact Chromium cache leaves under Library/Caches are rebuildable. Only
     # their children are eligible; the profile and leaf directories stay.
-    case "$path" in
+    case "$norm_path" in
         "$HOME/Library/Caches/Codex/Default/Cache/"* | \
             "$HOME/Library/Caches/Codex/Default/Code Cache/"* | \
-            "$HOME/Library/Caches/Codex/Default/Partitions/codex-browser-app/Cache/"* | \
-            "$HOME/Library/Caches/Codex/Default/Partitions/codex-browser-app/Code Cache/"* | \
             "$HOME/Library/Caches/Codex/codex-browser-app/Cache/"* | \
             "$HOME/Library/Caches/Codex/codex-browser-app/Code Cache/"*)
             _known_rebuildable_cache_path=true
             ;;
+        "$HOME/Library/Caches/ms-playwright-mcp/mcp-"*/Default/*)
+            # Playwright MCP profiles hold sign-ins; only the Default cache
+            # leaves of exactly one profile segment are rebuildable.
+            local _pw_mcp_rest="${norm_path#"$HOME/Library/Caches/ms-playwright-mcp/"}"
+            local _pw_mcp_leaf="${_pw_mcp_rest#*/}"
+            case "$_pw_mcp_leaf" in
+                "Default/Cache/"* | "Default/Code Cache/"* | "Default/GPUCache/"* | \
+                    "Default/DawnGraphiteCache/"* | "Default/DawnWebGPUCache/"*)
+                    _known_rebuildable_cache_path=true
+                    ;;
+            esac
+            ;;
+        "$HOME/Library/Caches/Codex/Default/Partitions/"*/*)
+            # One webview partition per MCP app sandbox plus codex-browser-app.
+            # Strip exactly one partition segment, so a Cache folder nested
+            # deeper, such as under Local Storage, keeps its protection.
+            local _codex_partition_leaf="${norm_path#"$HOME/Library/Caches/Codex/Default/Partitions/"*/}"
+            case "$_codex_partition_leaf" in
+                "Cache/"* | "Code Cache/"*) _known_rebuildable_cache_path=true ;;
+            esac
+            ;;
     esac
 
-    if is_orbstack_runtime_path "$path"; then
+    if is_orbstack_runtime_path "$norm_path"; then
         return 0
     fi
 
-    # 1. Keyword-based matching for system components (case-insensitive via character classes)
-    case "$path" in
-        *[Ss]ystem[Ss]ettings* | *[Ss]ystem[Pp]references* | *[Cc]ontrol[Cc]enter*)
+    # 1. Keyword-based matching for system components (case-insensitive via lower_path)
+    case "$lower_path" in
+        *systemsettings* | *systempreferences* | *controlcenter*)
             return 0
             ;;
-        *com.apple.[Ss]ettings* | *com.apple.[Ss]ETTINGS*)
-            return 0
-            ;;
-        *com.apple.[Nn]otes* | *com.apple.[Nn]OTES*)
+        *com.apple.settings* | *com.apple.notes*)
             return 0
             ;;
     esac
 
     # 2. Protect caches critical for system UI rendering
     # These caches are essential for modern macOS (Sonoma/Sequoia) system UI rendering
-    case "$path" in
+    case "$lower_path" in
         # System Settings and Control Center caches (CRITICAL - prevents blank panel bug)
-        *com.apple.systempreferences.cache* | *com.apple.Settings.cache* | *com.apple.controlcenter.cache*)
+        *com.apple.systempreferences.cache* | *com.apple.settings.cache* | *com.apple.controlcenter.cache*)
             return 0
             ;;
         # Finder and Dock (system essential)
@@ -460,18 +569,18 @@ should_protect_path() {
             return 0
             ;;
         # System XPC services and sandboxed containers
-        */Library/Containers/com.apple.Settings* | */Library/Containers/com.apple.SystemSettings* | */Library/Containers/com.apple.controlcenter*)
+        */library/containers/com.apple.settings* | */library/containers/com.apple.systemsettings* | */library/containers/com.apple.controlcenter*)
             return 0
             ;;
-        */Library/Group\ Containers/com.apple.systempreferences* | */Library/Group\ Containers/com.apple.Settings*)
+        */library/group\ containers/com.apple.systempreferences* | */library/group\ containers/com.apple.settings*)
             return 0
             ;;
         # OrbStack group containers hold live container filesystem images.
-        */Library/Group\ Containers/*dev.orbstack | */Library/Group\ Containers/*dev.orbstack/* | */.orbstack | */.orbstack/*)
+        */library/group\ containers/*dev.orbstack | */library/group\ containers/*dev.orbstack/* | */.orbstack | */.orbstack/*)
             return 0
             ;;
         # Shared file lists for System Settings (macOS Sequoia) - Issue #136
-        */com.apple.sharedfilelist/*com.apple.Settings* | */com.apple.sharedfilelist/*com.apple.SystemSettings* | */com.apple.sharedfilelist/*systempreferences*)
+        */com.apple.sharedfilelist/*com.apple.settings* | */com.apple.sharedfilelist/*com.apple.systemsettings* | */com.apple.sharedfilelist/*systempreferences*)
             return 0
             ;;
     esac
@@ -479,15 +588,26 @@ should_protect_path() {
     # 3. Extract bundle ID from sandbox paths
     # Matches: .../Library/Containers/bundle.id/...
     # Matches: .../Library/Group Containers/group.id/...
-    if [[ "$path" =~ /Library/Containers/([^/]+) ]] || [[ "$path" =~ /Library/Group\ Containers/([^/]+) ]]; then
-        local bundle_id="${BASH_REMATCH[1]}"
+    local _restore_nocasematch=false
+    if ! shopt -q nocasematch; then
+        shopt -s nocasematch
+        _restore_nocasematch=true
+    fi
+    local _matched_container=false
+    local bundle_id=""
+    if [[ "$norm_path" =~ /Library/Containers/([^/]+) ]] || [[ "$norm_path" =~ /Library/Group\ Containers/([^/]+) ]]; then
+        bundle_id="${BASH_REMATCH[1]}"
+        _matched_container=true
+    fi
+    [[ "$_restore_nocasematch" == "true" ]] && shopt -u nocasematch
+    if [[ "$_matched_container" == "true" ]]; then
         # Cache and tmp directories inside containers are regenerable by definition.
         # safe_clean calls explicitly target these; let them through instead of
         # blocking on the blanket com.apple.* match in should_protect_data.
-        if [[ "$path" == */Data/Library/Caches/* || "$path" == */Data/tmp/* ||
-            "$path" == "$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/log/"* ||
-            "$path" == "$HOME/Library/Containers/com.tencent.xinWeChat/Data/.wxapplet/WMPF/"* ]] ||
-            _is_wechat_web_profile_cache_child "$path"; then
+        if [[ "$norm_path" == */Data/Library/Caches/* || "$norm_path" == */Data/tmp/* ||
+            "$norm_path" == "$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/log/"* ||
+            "$norm_path" == "$HOME/Library/Containers/com.tencent.xinWeChat/Data/.wxapplet/WMPF/"* ]] ||
+            _is_wechat_web_profile_cache_child "$norm_path"; then
             _container_cache_path=true
         elif [[ "${MOLE_UNINSTALL_MODE:-0}" != "1" ]] && should_protect_data "$bundle_id"; then
             return 0
@@ -495,8 +615,8 @@ should_protect_path() {
     fi
 
     # 4. Check for specific hardcoded critical patterns
-    case "$path" in
-        *com.apple.Settings* | *com.apple.SystemSettings* | *com.apple.controlcenter* | *com.apple.finder* | *com.apple.dock*)
+    case "$lower_path" in
+        *com.apple.settings* | *com.apple.systemsettings* | *com.apple.controlcenter* | *com.apple.finder* | *com.apple.dock*)
             return 0
             ;;
     esac
@@ -504,17 +624,17 @@ should_protect_path() {
     # 4b. Endpoint security / EDR agent caches (CrowdStrike Falcon, SentinelOne,
     # etc.). Dedicated predicate so the same vendor list is reused by the
     # GPU-cache sweep in lib/clean/system.sh and matches deterministically.
-    if is_endpoint_security_cache_path "$path"; then
+    if is_endpoint_security_cache_path "$norm_path"; then
         return 0
     fi
 
     # 5. Protect critical preference files and user data
-    case "$path" in
-        */Library/Preferences/com.apple.dock.plist | */Library/Preferences/com.apple.finder.plist)
+    case "$lower_path" in
+        */library/preferences/com.apple.dock.plist | */library/preferences/com.apple.finder.plist)
             return 0
             ;;
         # Protect Mole's own runtime logs so cleanup cannot delete its active log targets.
-        */Library/Logs/mole | */Library/Logs/mole/ | */Library/Logs/mole/*)
+        */library/logs/mole | */library/logs/mole/*)
             return 0
             ;;
         # Codex Crashpad pending crash reports are disposable diagnostics and
@@ -526,14 +646,14 @@ should_protect_path() {
         # blanket protection below. The one cleaner for this level is
         # clean_codex_crashpad_pending, which adds age, process, handler,
         # and open-file gates on top.
-        */Library/Application\ Support/Codex/Crashpad/pending/*/*)
+        */library/application\ support/codex/crashpad/pending/*/*)
             return 0
             ;;
-        */Library/Application\ Support/Codex/Crashpad/pending/?*) ;;
+        */library/application\ support/codex/crashpad/pending/?*) ;;
         # Codex Desktop and CLI keep conversation indexes and app state in cache-
         # shaped paths. Default cleanup must not remove those records.
-        */Library/Application\ Support/Codex | */Library/Application\ Support/Codex/* | \
-            */Library/Logs/com.openai.codex | */Library/Logs/com.openai.codex/* | \
+        */library/application\ support/codex | */library/application\ support/codex/* | \
+            */library/logs/com.openai.codex | */library/logs/com.openai.codex/* | \
             */.codex/sessions | */.codex/sessions/* | \
             */.codex/auth.json | */.codex/history.jsonl | \
             */.codex/state_*.sqlite | */.codex/logs_*.sqlite | \
@@ -541,76 +661,116 @@ should_protect_path() {
             */.codex/cache/codex_app_directory | */.codex/cache/codex_app_directory/*)
             return 0
             ;;
+        # Claude Code keeps every conversation transcript, its file snapshots
+        # and the prompt history under ~/.claude. V1.36.3 aged out whole
+        # ~/.claude/projects folders as if they were logs; nothing there is
+        # rebuildable. Same three entries the Windows CLI protects, plus the
+        # exact ~/.claude root so a delete one level up cannot take them along;
+        # its other children (~/.claude/worktrees for purge) stay reachable.
+        "$lower_home/.claude" | \
+            */.claude/projects | */.claude/projects/* | \
+            */.claude/file-history | */.claude/file-history/* | \
+            */.claude/history.jsonl)
+            return 0
+            ;;
+        # The other AI tool stores Mole Mac's PathGuard refuses: plans, tasks,
+        # plugins, skills, memories, attachments, generated images and session
+        # archives are user data, not caches. No rule reaches them today.
+        */.claude/plans | */.claude/plans/* | */.claude/tasks | */.claude/tasks/* | \
+            */.claude/plugins | */.claude/plugins/* | */.claude/skills | */.claude/skills/* | \
+            */.claude/backups | */.claude/backups/* | */.claude/paste-cache | */.claude/paste-cache/* | \
+            */.codex/archived_sessions | */.codex/archived_sessions/* | \
+            */.codex/sqlite | */.codex/sqlite/* | */.codex/memories | */.codex/memories/* | \
+            */.codex/attachments | */.codex/attachments/* | \
+            */.codex/generated_images | */.codex/generated_images/* | \
+            */.codex/computer-use | */.codex/computer-use/* | */.codex/plugins | */.codex/plugins/* | \
+            */.grok/sessions | */.grok/sessions/* | \
+            */.gemini/antigravity | */.gemini/antigravity/* | */.gemini/tmp | */.gemini/tmp/*)
+            return 0
+            ;;
         # Bluetooth and WiFi configurations
-        */ByHost/com.apple.bluetooth.* | */ByHost/com.apple.wifi.*)
+        */byhost/com.apple.bluetooth.* | */byhost/com.apple.wifi.*)
             return 0
             ;;
         # NetworkExtension stores VPN tunnel state and provider preferences.
-        */Library/Preferences/com.apple.networkextension*.plist)
+        */library/preferences/com.apple.networkextension*.plist)
             return 0
             ;;
         # iCloud Drive - protect user's cloud synced data
-        */Library/Mobile\ Documents* | */Mobile\ Documents*)
+        */library/mobile\ documents* | */mobile\ documents*)
             return 0
             ;;
         # High-risk cleanup denylist: these cache/preferences paths are known
         # to contain license, account, plugin, MDM, or system-service state
         # despite cache-like names. Keep this as a protection overlay only; it
         # is not a cleanup allowlist.
-        */Library/Accounts | */Library/Accounts/* | \
-            */Library/Keychains | */Library/Keychains/* | \
-            */Library/Mail | */Library/Mail/* | \
-            */Library/Calendars | */Library/Calendars/* | \
-            */Library/Contacts | */Library/Contacts/*)
+        */library/accounts | */library/accounts/* | \
+            */library/keychains | */library/keychains/* | \
+            */library/mail | */library/mail/* | \
+            */library/calendars | */library/calendars/* | \
+            */library/contacts | */library/contacts/*)
             return 0
             ;;
-        /Library/Audio/Plug-Ins/Components | /Library/Audio/Plug-Ins/Components/* | \
-            /Library/Audio/Plug-Ins/VST | /Library/Audio/Plug-Ins/VST/* | \
-            /Library/Audio/Plug-Ins/VST3 | /Library/Audio/Plug-Ins/VST3/* | \
-            /Library/Application\ Support/iZotope | /Library/Application\ Support/iZotope/* | \
-            */Library/Application\ Support/iZotope | */Library/Application\ Support/iZotope/* | \
-            /Library/Application\ Support/LaserSoft\ Imaging | /Library/Application\ Support/LaserSoft\ Imaging/*)
+        /library/audio/plug-ins/components | /library/audio/plug-ins/components/* | \
+            /library/audio/plug-ins/vst | /library/audio/plug-ins/vst/* | \
+            /library/audio/plug-ins/vst3 | /library/audio/plug-ins/vst3/* | \
+            /library/application\ support/izotope | /library/application\ support/izotope/* | \
+            */library/application\ support/izotope | */library/application\ support/izotope/* | \
+            /library/application\ support/lasersoft\ imaging | /library/application\ support/lasersoft\ imaging/*)
             return 0
             ;;
-        */Library/Preferences/com.native-instruments* | \
-            */Library/Preferences/com.avid.mediacomposer*.plist | \
-            */Library/Preferences/com.fabfilter.*.[0-9].plist | \
-            */Library/Preferences/com.fabfilter.*.[0-9][0-9].plist | \
-            */Library/Preferences/com.paceap.*.plist)
+        */library/preferences/com.native-instruments* | \
+            */library/preferences/com.avid.mediacomposer*.plist | \
+            */library/preferences/com.fabfilter.*.[0-9].plist | \
+            */library/preferences/com.fabfilter.*.[0-9][0-9].plist | \
+            */library/preferences/com.paceap.*.plist)
             return 0
             ;;
-        /private/var/folders/*/C/com.native-instruments* | \
-            /private/var/folders/*/C/com.avid.mediacomposer* | \
-            /private/var/folders/*/C/com.paceap.eden.iLokLicenseManager*)
+        /private/var/folders/*/c/com.native-instruments* | \
+            /private/var/folders/*/c/com.avid.mediacomposer* | \
+            /private/var/folders/*/c/com.paceap.eden.iloklicensemanager*)
             return 0
             ;;
-        */Library/Caches/ms-playwright | */Library/Caches/ms-playwright/* | \
-            */Library/Caches/app.cotypist.Cotypist | */Library/Caches/app.cotypist.Cotypist/* | \
-            */Library/Caches/com.displaylink.DisplayLinkUserAgent | */Library/Caches/com.displaylink.DisplayLinkUserAgent/* | \
-            */Library/Caches/com.lasersoft-imaging.SilverFast9 | */Library/Caches/com.lasersoft-imaging.SilverFast9/* | \
-            */Library/Caches/com.lasersoft-imaging.SilverFast-9-Installer | */Library/Caches/com.lasersoft-imaging.SilverFast-9-Installer/* | \
-            */Library/Caches/Adobe\ * | \
-            */Library/Caches/*\ Adobe* | \
-            */Library/Caches/com.apple.containermanagerd | */Library/Caches/com.apple.containermanagerd/* | \
-            */Library/Caches/com.apple.homed | */Library/Caches/com.apple.homed/* | \
-            */Library/Caches/com.apple.ap.adprivacyd | */Library/Caches/com.apple.ap.adprivacyd/* | \
-            */Library/Caches/FamilyCircle | */Library/Caches/FamilyCircle/* | \
-            */Library/Caches/com.apple.HomeKit | */Library/Caches/com.apple.HomeKit/* | \
-            */Library/Caches/com.apple.WorkflowKit.BackgroundShortcutRunner.ShortcutsSandboxCache | */Library/Caches/com.apple.WorkflowKit.BackgroundShortcutRunner.ShortcutsSandboxCache/* | \
-            */Library/Caches/com.apple.siriactionsd.ShortcutsSandboxCache | */Library/Caches/com.apple.siriactionsd.ShortcutsSandboxCache/*)
+        # Playwright MCP keeps persistent browser profiles here, with sign-ins;
+        # only the cache leaves marked rebuildable above may go.
+        */library/caches/ms-playwright-mcp | */library/caches/ms-playwright-mcp/*)
+            [[ "$_known_rebuildable_cache_path" == "true" ]] || return 0
+            ;;
+        # Browser builds (ms-playwright) and the playwright-go driver
+        # (ms-playwright-go) are what Playwright launches, not caches.
+        # Coursier keeps sbt's dependency store (v1) and the JDK that
+        # `cs setup` points JAVA_HOME at (arc; jvm before Coursier 2.1).
+        */library/caches/ms-playwright* | \
+            */library/caches/camoufox | */library/caches/camoufox/* | \
+            */library/caches/cypress | */library/caches/cypress/* | \
+            */.cache/puppeteer | */.cache/puppeteer/* | \
+            */library/caches/coursier | */library/caches/coursier/* | \
+            */library/caches/app.cotypist.cotypist | */library/caches/app.cotypist.cotypist/* | \
+            */library/caches/com.displaylink.displaylinkuseragent | */library/caches/com.displaylink.displaylinkuseragent/* | \
+            */library/caches/com.lasersoft-imaging.silverfast9 | */library/caches/com.lasersoft-imaging.silverfast9/* | \
+            */library/caches/com.lasersoft-imaging.silverfast-9-installer | */library/caches/com.lasersoft-imaging.silverfast-9-installer/* | \
+            */library/caches/adobe\ * | \
+            */library/caches/*\ adobe* | \
+            */library/caches/com.apple.containermanagerd | */library/caches/com.apple.containermanagerd/* | \
+            */library/caches/com.apple.homed | */library/caches/com.apple.homed/* | \
+            */library/caches/com.apple.ap.adprivacyd | */library/caches/com.apple.ap.adprivacyd/* | \
+            */library/caches/familycircle | */library/caches/familycircle/* | \
+            */library/caches/com.apple.homekit | */library/caches/com.apple.homekit/* | \
+            */library/caches/com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache | */library/caches/com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache/* | \
+            */library/caches/com.apple.siriactionsd.shortcutssandboxcache | */library/caches/com.apple.siriactionsd.shortcutssandboxcache/*)
             return 0
             ;;
         # Google ID store and Clearcut queue. Deleting them while Gemini runs
         # starts an unbounded write loop (#1607).
-        */Library/Caches/GIPPseudonymousID | */Library/Caches/GIPPseudonymousID/* | \
-            */Library/Caches/CCTClearcutLogger | */Library/Caches/CCTClearcutLogger/*)
+        */library/caches/gippseudonymousid | */library/caches/gippseudonymousid/* | \
+            */library/caches/cctclearcutlogger | */library/caches/cctclearcutlogger/*)
             return 0
             ;;
         # Wallpaper and aerial screen saver assets are user-selected content.
         # Their download-time mtime does not indicate whether they are active,
         # and deleting them forces a large re-download and selection reset.
-        */Library/Application\ Support/com.apple.idleassetsd | */Library/Application\ Support/com.apple.idleassetsd/* | \
-            */Library/Application\ Support/com.apple.wallpaper | */Library/Application\ Support/com.apple.wallpaper/*)
+        */library/application\ support/com.apple.idleassetsd | */library/application\ support/com.apple.idleassetsd/* | \
+            */library/application\ support/com.apple.wallpaper | */library/application\ support/com.apple.wallpaper/*)
             return 0
             ;;
         # CoreAudio and audio subsystem caches (issue #553)
@@ -642,12 +802,9 @@ should_protect_path() {
             done
         else
             # Normal mode (cleanup): protect both system-critical and data-protected bundles
-            for pattern in "${SYSTEM_CRITICAL_BUNDLES[@]}" "${DATA_PROTECTED_BUNDLES[@]}"; do
-                # shellcheck disable=SC2053 # unquoted RHS is the glob, as in bundle_matches_pattern
-                if [[ -n "$pattern" && "$path" == $pattern ]]; then
-                    return 0
-                fi
-            done
+            if _mole_matches_protected_glob "$path" "$_MOLE_CLEAN_PROTECTED_GLOB"; then
+                return 0
+            fi
         fi
 
         # 7. Check if the filename itself matches any protected patterns
@@ -934,20 +1091,42 @@ find_shared_app_paths() {
     shift 2
     local _MOLE_UNINSTALL_DISCOVERY_DEADLINE="${_MOLE_UNINSTALL_DISCOVERY_DEADLINE:-$((SECONDS + MOLE_TIMEOUT_DISK_VERIFY_SEC))}"
 
-    [[ -n "$app_name" && ${#app_name} -ge 5 ]] || return 0
-    _mole_uninstall_is_common_app_name "$app_name" && return 0
-
     local product_token=""
     local token_pair
     if token_pair=$(_mole_uninstall_vendor_product_tokens "$bundle_id" 2> /dev/null); then
         IFS='|' read -r _ product_token <<< "$token_pair"
     fi
 
-    local app_lower nospace_lower hyphen_lower underscore_lower product_lower
-    app_lower=$(_mole_uninstall_lower "$app_name")
-    nospace_lower=$(_mole_uninstall_lower "${app_name// /}")
-    hyphen_lower=$(_mole_uninstall_lower "${app_name// /-}")
-    underscore_lower=$(_mole_uninstall_lower "${app_name// /_}")
+    # A localized display name can be short or non-Latin ("UU远程", four
+    # characters) while the folder carries the unlocalized product name
+    # (/Users/Shared/UURemote, bundle id com.netease.uuremote), which an
+    # English locale already reached through the name. Such a name still
+    # reaches the folder through the product token alone, held to the same
+    # length and common-name gate (Mole Mac alternateIdentityPatterns).
+    # A common display name ("Music", "Files") stops discovery instead: its
+    # product token is just as generic and /Users/Shared/Audio is not its own.
+    _mole_uninstall_is_common_app_name "$app_name" && return 0
+    local name_usable=true
+    if [[ -z "$app_name" || ${#app_name} -lt 5 ]]; then
+        name_usable=false
+    fi
+    if [[ "$name_usable" != "true" ]]; then
+        [[ ${#product_token} -ge 5 ]] || return 0
+        _mole_uninstall_is_common_app_name "$product_token" && return 0
+        # Platform words name no product on their own (com.thebrowser.Browser,
+        # com.vendor.desktop), so they never stand in for the display name.
+        case "$(_mole_uninstall_lower "$product_token")" in
+            browser | desktop | macos | application | mac-app | macapp | osx-app) return 0 ;;
+        esac
+    fi
+
+    local app_lower="" nospace_lower="" hyphen_lower="" underscore_lower="" product_lower
+    if [[ "$name_usable" == "true" ]]; then
+        app_lower=$(_mole_uninstall_lower "$app_name")
+        nospace_lower=$(_mole_uninstall_lower "${app_name// /}")
+        hyphen_lower=$(_mole_uninstall_lower "${app_name// /-}")
+        underscore_lower=$(_mole_uninstall_lower "${app_name// /_}")
+    fi
     product_lower=$(_mole_uninstall_lower "$product_token")
 
     local scan_file=""
@@ -966,6 +1145,12 @@ find_shared_app_paths() {
         while IFS= read -r -d '' candidate; do
             base="${candidate##*/}"
             lower_base=$(_mole_uninstall_lower "$base")
+            if [[ "$name_usable" != "true" ]]; then
+                # The product token alone names only its exact folder, never
+                # "<token> Data" or "<token>-cache" (com.vendor.player).
+                [[ "$lower_base" == "$product_lower" ]] && matched_paths+=("$candidate")
+                continue
+            fi
             if _mole_uninstall_name_variant_matches "$lower_base" \
                 "$app_lower" "$nospace_lower" "$hyphen_lower" "$underscore_lower" "$product_lower"; then
                 matched_paths+=("$candidate")
@@ -1116,7 +1301,7 @@ _mole_uninstall_embedded_bundle_ids() {
             xpc | appex) ;;
             app)
                 case "$bundle_root" in
-                    "$app_path/Contents/Library/LoginItems/"*) ;;
+                    "$app_path/Contents/Library/LoginItems/"* | "$app_path/Contents/Preferences/"*) ;;
                     *) continue ;;
                 esac
                 ;;
@@ -1201,6 +1386,210 @@ mole_playcover_alias_target() {
     printf '%s\n' "$target"
 }
 
+# Whether another build of an app family is installed: the stable app
+# ("Zed.app"), a channel ("Zed Nightly.app") or a second copy of the same name
+# in /Applications or ~/Applications, other than the app being removed. Its
+# name-derived folders ("Application Support/Zed") are that build's data too,
+# so an uninstall must not take them (Mole Mac RemnantScanner
+# markingDefaultSelectableData). Only ever narrows what is removed.
+_mole_app_family_sibling_installed() {
+    local family="$1"
+    local app_path="${2:-}"
+    local suffixes="$3"
+    [[ -n "$family" ]] || return 1
+    local -a roots=("/Applications" "$HOME/Applications")
+    # Test-only: Bats exports BATS_TEST_FILENAME, so a suite never reads the
+    # host's /Applications (tests/helpers/common.bash sets an empty root).
+    if [[ "${MOLE_TEST_MODE:-0}" == "1" || "${MOLE_TEST_NO_AUTH:-0}" == "1" ||
+        -n "${BATS_TEST_FILENAME:-}" ]] && [[ -n "${MOLE_TEST_APP_FAMILY_ROOT:-}" ]]; then
+        roots=("$MOLE_TEST_APP_FAMILY_ROOT")
+    fi
+    local root candidate stem channel
+    for root in "${roots[@]}"; do
+        [[ -d "$root" ]] || continue
+        for candidate in "$root/$family".[aA][pP][pP] "$root/$family "*.[aA][pP][pP]; do
+            [[ -d "$candidate" ]] || continue
+            if [[ -n "$app_path" && -e "$app_path" && "$candidate" -ef "$app_path" ]]; then
+                continue
+            fi
+            stem="${candidate##*/}"
+            stem="${stem%.*}"
+            [[ "$stem" == "$family" ]] && return 0
+            channel="${stem#"$family" }"
+            [[ "$channel" != "$stem" && "$channel" =~ ^(${suffixes})$ ]] && return 0
+        done
+    done
+    return 1
+}
+
+# The base name an app's family shares: "Zed Nightly" and "Zed" are both "Zed",
+# and so are "Alfred 4" and "Alfred 5" (#2027). This list only narrows what an
+# uninstall takes, so a release number counts without bundle evidence.
+_mole_app_family_suffixes="Nightly|Beta|Alpha|Dev|Canary|Preview|Insider|Edge|Stable|Release|RC|LTS"
+_mole_app_family_suffixes+="|Developer Edition|Technology Preview|[0-9]+"
+
+# Print the lowercase name leaves ("zed", "zed-nightly"...) of the family that
+# another installed build still uses, or nothing when no other build is
+# installed. While one is, those name-derived leaves are its data too.
+_mole_app_family_shared_leaves() {
+    local app_name="$1" app_path="${2:-}"
+    local base_name="$app_name"
+    if [[ "$app_name" =~ ^(.+)[[:space:]]+(${_mole_app_family_suffixes})$ ]]; then
+        base_name="${BASH_REMATCH[1]}"
+    fi
+    _mole_app_family_sibling_installed "$base_name" "$app_path" "$_mole_app_family_suffixes" || return 0
+    local variant
+    for variant in "$base_name" "${base_name// /}" "${base_name// /-}" "${base_name// /_}"; do
+        printf '%s\n' "$variant" | /usr/bin/tr '[:upper:]' '[:lower:]'
+    done
+}
+
+# 0 when the path's leaf, minus .plist or .savedState, is one of the leaves.
+_mole_path_is_family_leaf() {
+    local candidate_leaf="${1%/}"
+    shift
+    candidate_leaf="${candidate_leaf##*/}"
+    candidate_leaf="${candidate_leaf%.plist}"
+    candidate_leaf="${candidate_leaf%.savedState}"
+    candidate_leaf=$(printf '%s' "$candidate_leaf" | /usr/bin/tr '[:upper:]' '[:lower:]')
+    local family_leaf
+    for family_leaf in "$@"; do
+        [[ "$candidate_leaf" == "$family_leaf" ]] && return 0
+    done
+    return 1
+}
+
+# Scan writable /Applications and ~/Applications for small plain Finder alias
+# files (*.app, 1..65536 bytes, owned by the user) whose bookmark points
+# strictly inside the outgoing app bundle (e.g. DoubaoWork's helper browser
+# alias). An alias whose stored path is not inside the bundle or ~/.Trash, by
+# string comparison alone, is skipped before any disk call, so an alias into
+# ~/Documents or onto a network share never raises a privacy prompt or waits on
+# a dead mount. Never mounts volumes or shows UI, and skips if any resolved
+# target still exists outside the outgoing bundle.
+_mole_find_app_finder_aliases() {
+    local app_path="${1%/}"
+    [[ -n "$app_path" && "$app_path" == *.[aA][pP][pP] ]] || return 0
+
+    local sys_apps_dir="/Applications"
+    if [[ "${MOLE_TEST_MODE:-0}" == "1" || "${MOLE_TEST_NO_AUTH:-0}" == "1" ]] && [[ -n "${MOLE_UNINSTALL_SYSTEM_APPS_DIR:-}" ]]; then
+        sys_apps_dir="$MOLE_UNINSTALL_SYSTEM_APPS_DIR"
+    fi
+    local -a roots=()
+    [[ -d "$sys_apps_dir" && -w "$sys_apps_dir" ]] && roots+=("${sys_apps_dir%/}")
+    if [[ -d "$HOME/Applications" && -w "$HOME/Applications" && "${HOME%/}/Applications" != "${sys_apps_dir%/}" ]]; then
+        roots+=("${HOME%/}/Applications")
+    fi
+    [[ ${#roots[@]} -gt 0 ]] || return 0
+
+    local -a candidates=()
+    local root candidate size_bytes
+    local nullglob_was_set=0
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    for root in "${roots[@]}"; do
+        for candidate in "$root"/*.[aA][pP][pP]; do
+            [[ "$candidate" != "$app_path" ]] || continue
+            [[ -f "$candidate" && ! -L "$candidate" && -O "$candidate" ]] || continue
+            size_bytes=$("$STAT_BSD" -f %z "$candidate" 2> /dev/null) || continue
+            [[ "$size_bytes" =~ ^[0-9]+$ && $size_bytes -ge 1 && $size_bytes -le 65536 ]] || continue
+            if declare -f should_protect_path > /dev/null 2>&1 && MOLE_UNINSTALL_MODE=1 should_protect_path "$candidate"; then
+                continue
+            fi
+            candidates+=("$candidate")
+        done
+    done
+    [[ $nullglob_was_set -eq 1 ]] || shopt -u nullglob
+    [[ ${#candidates[@]} -gt 0 ]] || return 0
+
+    local jxa_script
+    jxa_script=$(
+        cat << 'JXA'
+ObjC.import("Foundation");
+function canon(p) {
+    if (!p) return "";
+    var s = $(p).stringByStandardizingPath.stringByResolvingSymlinksInPath.js;
+    if (s.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+    return s;
+}
+function lexical(p) {
+    if (!p) return "";
+    var s = p.replace(/\/+/g, "/").replace(/^\/private\/(tmp|var|etc)(\/|$)/, "/$1$2");
+    if (s.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+    return s;
+}
+function hasTraversal(p) {
+    return !p || !p.startsWith("/") || p.indexOf("/../") !== -1 || p.endsWith("/..") || p === "..";
+}
+function isInside(child, parent) {
+    var cl = child.toLowerCase();
+    var pl = parent.toLowerCase();
+    return cl.startsWith(pl + "/");
+}
+function run(argv) {
+    if (argv.length < 3) return "";
+    var appPath = canon(argv[0]);
+    var trashDir = canon(argv[1]);
+    var appPathRaw = lexical(argv[0]);
+    var trashRaw = lexical(argv[1]);
+    var fm = $.NSFileManager.defaultManager;
+    var out = [];
+    for (var i = 2; i < argv.length; i++) {
+        var candidate = argv[i];
+        var url = $.NSURL.fileURLWithPath(candidate);
+        var isAlias = Ref();
+        if (!url.getResourceValueForKeyError(isAlias, $.NSURLIsAliasFileKey, $())) continue;
+        if (!ObjC.unwrap(isAlias[0])) continue;
+        var data = $.NSURL.bookmarkDataWithContentsOfURLError(url, $());
+        if (!data || data.isNil()) continue;
+        var values = $.NSURL.resourceValuesForKeysFromBookmarkData($([$.NSURLPathKey]), data);
+        if (!values || values.isNil()) continue;
+        var rawStored = values.objectForKey($.NSURLPathKey);
+        if (!rawStored || rawStored.isNil()) continue;
+        var storedStr = ObjC.unwrap(rawStored);
+        if (hasTraversal(storedStr)) continue;
+        var lex = lexical(storedStr);
+        if (!(isInside(lex, appPathRaw) || isInside(lex, appPath) ||
+            (trashRaw && isInside(lex, trashRaw)) || (trashDir && isInside(lex, trashDir)))) continue;
+        var stored = canon(storedStr);
+        var targets = [stored];
+        if (isInside(stored, appPath) || (trashDir && isInside(stored, trashDir))) {
+            var stale = Ref();
+            var resolved = $.NSURL.URLByResolvingBookmarkDataOptionsRelativeToURLBookmarkDataIsStaleError(
+                data, (1 << 8) | (1 << 9), $(), stale, $()
+            );
+            if (resolved && !resolved.isNil()) {
+                var resPath = ObjC.unwrap(resolved.path);
+                if (!hasTraversal(resPath)) {
+                    targets.push(canon(resPath));
+                }
+            }
+        }
+        var pointsInside = false;
+        var existsOutside = false;
+        for (var j = 0; j < targets.length; j++) {
+            var t = targets[j];
+            if (isInside(t, appPath)) {
+                pointsInside = true;
+            } else if (fm.fileExistsAtPath(t)) {
+                existsOutside = true;
+            }
+        }
+        if (pointsInside && !existsOutside) {
+            out.push(candidate);
+        }
+    }
+    return out.join("\n");
+}
+JXA
+    )
+    local probe_out="" probe_rc=0
+    probe_out=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+        /usr/bin/osascript -l JavaScript -e "$jxa_script" "$app_path" "$HOME/.Trash" "${candidates[@]}" 2> /dev/null) || probe_rc=$?
+    [[ $probe_rc -eq 0 && -n "$probe_out" ]] || return 0
+    printf '%s\n' "$probe_out"
+}
+
 find_app_files() {
     local bundle_id="$1"
     local app_name="$2"
@@ -1237,6 +1626,21 @@ find_app_files() {
     version_suffixes+="|Developer Edition|Technology Preview"
     if [[ "$app_name" =~ ^(.+)[[:space:]]+(${version_suffixes})$ ]]; then
         base_name="${BASH_REMATCH[1]}"
+    fi
+    # "Alfred 4.app" writes to "Application Support/Alfred", its CFBundleName
+    # (#2027). A trailing release number is dropped only when the bundle itself
+    # names the shorter product; a file name alone proves nothing.
+    if [[ "$base_name" == "$app_name" && -n "$app_path" &&
+        "$app_name" =~ ^(.+)[[:space:]]+[0-9]+$ ]]; then
+        local numbered_base="${BASH_REMATCH[1]}" bundle_short_name=""
+        if [[ -f "$app_path/Contents/Info.plist" ]]; then
+            bundle_short_name=$(/usr/bin/plutil -extract CFBundleName raw \
+                "$app_path/Contents/Info.plist" 2> /dev/null) || bundle_short_name=""
+        fi
+        if [[ "$bundle_short_name" == "$numbered_base" ]] &&
+            ! _mole_uninstall_is_common_app_name "$numbered_base"; then
+            base_name="$numbered_base"
+        fi
     fi
     local base_lowercase=$(echo "$base_name" | /usr/bin/tr '[:upper:]' '[:lower:]') # "Zed" -> "zed"
 
@@ -1938,6 +2342,13 @@ find_app_files() {
         done
     fi
 
+    # Antigravity keeps its extensions in ~/.antigravity. The name patterns
+    # already reach its Library folders, but a top-level dotdir needs an exact
+    # product rule, as ~/.vscode does above. Issue #2165.
+    if [[ "$collect_toolchain_leftovers" == "true" && "$bundle_id" == "com.google.antigravity" ]]; then
+        [[ -d "$HOME/.antigravity" && ! -L "$HOME/.antigravity" ]] && files_to_clean+=("$HOME/.antigravity")
+    fi
+
     # 7. Raycast
     if [[ "$bundle_id" == "com.raycast.macos" ]]; then
         # Standard user directories
@@ -2041,6 +2452,27 @@ find_app_files() {
         done
     fi
 
+    # Finder alias files in /Applications or ~/Applications pointing inside the
+    # outgoing bundle (e.g. helper browser aliases) leave with the app.
+    if [[ -n "$app_path" ]]; then
+        local finder_alias_path=""
+        while IFS= read -r finder_alias_path; do
+            [[ -n "$finder_alias_path" ]] && files_to_clean+=("$finder_alias_path")
+        done < <(_mole_find_app_finder_aliases "$app_path")
+    fi
+
+    # While another build of the family is installed, the family's
+    # name-derived leaves ("Zed", "zed", ".plist", ".savedState") are its data
+    # too: a channel build never takes the stable app's folders, and the stable
+    # app never takes folders a channel still uses. Bundle-id leaves stay.
+    local family_shared=false
+    local -a family_leaves=()
+    local family_leaf_line
+    while IFS= read -r family_leaf_line; do
+        [[ -n "$family_leaf_line" ]] && family_leaves+=("$family_leaf_line")
+    done < <(_mole_app_family_shared_leaves "$app_name" "$app_path")
+    [[ ${#family_leaves[@]} -gt 0 ]] && family_shared=true
+
     # Preserve discovery order while collapsing exact duplicates. A leftover
     # can be found first through a bundle-id prefix and again through an
     # embedded extension id; it should be previewed and removed only once.
@@ -2051,6 +2483,10 @@ find_app_files() {
         local duplicate_path=false
         for candidate_path in "${files_to_clean[@]}"; do
             duplicate_path=false
+            if [[ "$family_shared" == "true" ]] &&
+                _mole_path_is_family_leaf "$candidate_path" "${family_leaves[@]}"; then
+                continue
+            fi
             if [[ ${#unique_files_to_clean[@]} -gt 0 ]]; then
                 for seen_path in "${unique_files_to_clean[@]}"; do
                     if [[ "$candidate_path" == "$seen_path" ]]; then
@@ -2061,7 +2497,9 @@ find_app_files() {
             fi
             [[ "$duplicate_path" == "true" ]] || unique_files_to_clean+=("$candidate_path")
         done
-        printf '%s\n' "${unique_files_to_clean[@]}"
+        if [[ ${#unique_files_to_clean[@]} -gt 0 ]]; then
+            printf '%s\n' "${unique_files_to_clean[@]}"
+        fi
     fi
     rm -f -- "$discovery_scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
     return 0
@@ -2140,6 +2578,7 @@ get_diagnostic_report_paths_for_app() {
 find_app_system_files() {
     local bundle_id="$1"
     local app_name="$2"
+    local app_path="${3:-}"
     local _MOLE_UNINSTALL_DISCOVERY_DEADLINE="${_MOLE_UNINSTALL_DISCOVERY_DEADLINE:-$((SECONDS + MOLE_TIMEOUT_DISK_VERIFY_SEC))}"
     local -a system_files=()
     local system_scan_file=""
@@ -2390,9 +2829,22 @@ find_app_system_files() {
         return "$system_scan_rc"
     fi
 
-    local combined_files=""
+    # Same family rule as find_app_files: /Library/Application Support/Firefox
+    # stays while Firefox Developer Edition is installed.
+    local -a family_leaves=()
+    local family_leaf_line
+    while IFS= read -r family_leaf_line; do
+        [[ -n "$family_leaf_line" ]] && family_leaves+=("$family_leaf_line")
+    done < <(_mole_app_family_shared_leaves "$app_name" "$app_path")
+    local combined_files="" system_file
     if [[ ${#system_files[@]} -gt 0 ]]; then
-        combined_files=$(printf '%s\n' "${system_files[@]}")
+        for system_file in "${system_files[@]}"; do
+            if [[ ${#family_leaves[@]} -gt 0 ]] &&
+                _mole_path_is_family_leaf "$system_file" "${family_leaves[@]}"; then
+                continue
+            fi
+            combined_files+="${combined_files:+$'\n'}$system_file"
+        done
     fi
 
     if [[ -n "$receipt_files" ]]; then
@@ -2685,8 +3137,8 @@ force_kill_app() {
         else
             # Escape embedded double quotes in app_name before passing into
             # the AppleScript literal.
-            local escaped_name="${app_name//\\/\\\\}"
-            escaped_name="${escaped_name//\"/\\\"}"
+            local escaped_name=""
+            mole_applescript_escape escaped_name "$app_name"
             quit_target="\"$escaped_name\""
         fi
         run_with_timeout "$MOLE_TIMEOUT_SHORT_QUERY_SEC" osascript -e "tell application $quit_target to quit" > /dev/null 2>&1 < /dev/null &

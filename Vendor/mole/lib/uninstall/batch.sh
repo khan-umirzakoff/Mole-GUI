@@ -58,22 +58,41 @@ has_sensitive_data() {
 decode_file_list() {
     local encoded="$1"
     local app_name="$2"
-    local decoded
+    local decoded_file decoded
+
+    if ! decoded_file=$(create_temp_file 2> /dev/null); then
+        log_error "Failed to create temporary file for file list $app_name" >&2
+        echo ""
+        return 0
+    fi
 
     # macOS uses -D, GNU uses -d. Always return 0 for set -e safety.
-    if ! decoded=$(printf '%s' "$encoded" | base64 -D 2> /dev/null); then
-        if ! decoded=$(printf '%s' "$encoded" | base64 -d 2> /dev/null); then
+    if ! printf '%s' "$encoded" | base64 -D > "$decoded_file" 2> /dev/null; then
+        if ! printf '%s' "$encoded" | base64 -d > "$decoded_file" 2> /dev/null; then
             log_error "Failed to decode file list for $app_name" >&2
+            rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
             echo ""
             return 0 # Return success with empty string
         fi
     fi
 
-    if [[ "$decoded" =~ $'\0' ]]; then
+    # Bash variables cannot safely carry NUL bytes, and Bash 3.2 expands
+    # $'\0' to an empty regex. Compare the decoded bytes before reading them.
+    # shellcheck disable=SC2094 # cmp only reads the exact scratch file.
+    if ! LC_ALL=C tr -d '\000' < "$decoded_file" | cmp -s - "$decoded_file"; then
         log_warning "File list for $app_name contains null bytes, rejecting" >&2
+        rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
         echo ""
         return 0 # Return success with empty string
     fi
+
+    if ! decoded=$(cat "$decoded_file"); then
+        log_error "Failed to read decoded file list for $app_name" >&2
+        rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
+        echo ""
+        return 0
+    fi
+    rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
 
     while IFS= read -r line; do
         if [[ -n "$line" && ! "$line" =~ ^/ ]]; then
@@ -96,22 +115,41 @@ decode_file_list() {
 decode_bundle_id_list() {
     local encoded="$1"
     local app_name="$2"
-    local decoded
+    local decoded_file decoded
+
+    if ! decoded_file=$(create_temp_file 2> /dev/null); then
+        log_error "Failed to create temporary file for helper id list $app_name" >&2
+        echo ""
+        return 0
+    fi
 
     # macOS uses -D, GNU uses -d. Always return 0 for set -e safety.
-    if ! decoded=$(printf '%s' "$encoded" | base64 -D 2> /dev/null); then
-        if ! decoded=$(printf '%s' "$encoded" | base64 -d 2> /dev/null); then
+    if ! printf '%s' "$encoded" | base64 -D > "$decoded_file" 2> /dev/null; then
+        if ! printf '%s' "$encoded" | base64 -d > "$decoded_file" 2> /dev/null; then
             log_error "Failed to decode helper id list for $app_name" >&2
+            rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
             echo ""
             return 0
         fi
     fi
 
-    if [[ "$decoded" =~ $'\0' ]]; then
+    # Keep this check byte-oriented for Bash 3.2 compatibility; NUL cannot be
+    # represented in a shell variable and $'\0' becomes an empty regex there.
+    # shellcheck disable=SC2094 # cmp only reads the exact scratch file.
+    if ! LC_ALL=C tr -d '\000' < "$decoded_file" | cmp -s - "$decoded_file"; then
         log_warning "Helper id list for $app_name contains null bytes, rejecting" >&2
+        rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
         echo ""
         return 0
     fi
+
+    if ! decoded=$(cat "$decoded_file"); then
+        log_error "Failed to read decoded helper id list for $app_name" >&2
+        rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
+        echo ""
+        return 0
+    fi
+    rm -f "$decoded_file" 2> /dev/null || true # SAFE: exact scratch file created above
 
     echo "$decoded"
     return 0
@@ -218,22 +256,20 @@ append_line() {
 
 format_uninstall_preview_path() {
     local path="$1"
-    # Replacement must come from a variable: bash 5.3+ tilde-expands a literal
-    # unquoted ~ in the patsub replacement, turning this into a no-op.
-    local tilde='~'
-    local display_path="${path/#$HOME/$tilde}"
+    local display_path
+    display_path=$(mole_tilde_path "$path")
     local size_kb="0"
     local size_rc=0
     if [[ $# -gt 1 ]]; then
         size_kb="$2"
-    else
+    elif ! mole_sizing_would_ask_for_app_data "$path"; then
         size_kb=$(get_path_size_kb "$path" 2> /dev/null) || size_rc=$?
         mole_rc_timeout_or_signal "$size_rc" && return "$size_rc"
         [[ $size_rc -eq 0 ]] || size_kb="0"
     fi
 
     if [[ "$size_kb" =~ ^[0-9]+$ && "$size_kb" -gt 0 ]]; then
-        printf '%s %s, %s%s' "$display_path" "$GRAY" "$(bytes_to_human "$((size_kb * 1024))")" "$NC"
+        printf '%s %s· %s%s' "$display_path" "$GRAY" "$(bytes_to_human "$((size_kb * 1024))")" "$NC"
     else
         printf '%s' "$display_path"
     fi
@@ -634,8 +670,8 @@ remove_login_item() {
         # Skip AppleScript during tests to avoid permission dialogs
         if [[ "${MOLE_TEST_MODE:-0}" != "1" && "${MOLE_TEST_NO_AUTH:-0}" != "1" ]]; then
             # Escape double quotes and backslashes for AppleScript
-            local escaped_name="${clean_name//\\/\\\\}"
-            escaped_name="${escaped_name//\"/\\\"}"
+            local escaped_name=""
+            mole_applescript_escape escaped_name "$clean_name"
 
             local login_item_rc=0 deleted_count=""
             deleted_count=$(
@@ -681,6 +717,46 @@ _uninstall_container_is_stub() {
         -print -quit 2> /dev/null) || scan_rc=$?
     mole_rc_signal "$scan_rc" && return "$scan_rc"
     [[ $scan_rc -eq 0 && -z "$entry" ]]
+}
+
+# True when a tree holds an entry System Integrity Protection guards, which
+# nothing outside recoveryOS can remove: the restricted or sunlnk flag, the
+# com.apple.rootless attribute, or an entry macOS refuses to stat at all. Moved
+# to the Trash, such a folder fails every Empty Trash afterwards. A scan that
+# cannot prove protection (timeout, any other error) answers no. The system
+# find by full path: a GNU find earlier in PATH rejects these predicates.
+_uninstall_find_system_protected() {
+    LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" /usr/bin/find "$1" -maxdepth 4 \
+        \( -flags +restricted -o -flags +sunlnk -o -xattrname com.apple.rootless \) \
+        -print -quit
+}
+
+_uninstall_tree_holds_system_protected_entry() {
+    local errors="" hit="" refusals="" scan_rc=0 line=""
+    errors=$(create_temp_file) || return 1
+    hit=$(_uninstall_find_system_protected "$1" 2> "$errors") || scan_rc=$?
+    refusals=$(cat "$errors" 2> /dev/null) || refusals=""
+    rm -f -- "$errors" 2> /dev/null || true # SAFE: exact tracked temp file created above
+    mole_rc_signal "$scan_rc" && return "$scan_rc"
+    [[ -n "$hit" ]] && return 0
+    while IFS= read -r line; do
+        [[ "$line" == "find: "*": Operation not permitted" ]] && return 0
+    done <<< "$refusals"
+    return 1
+}
+
+# Asked only of a sandbox or group container's own folder, and only with Full
+# Disk Access: the walk reads into another app's container, and without the
+# grant a refused read proves nothing and may raise macOS's own prompt. A dry
+# run moves nothing, so it does not walk.
+_uninstall_container_holds_system_protected_entry() {
+    case "${1%/*}" in
+        "$HOME/Library/Containers" | "$HOME/Library/Group Containers") ;;
+        *) return 1 ;;
+    esac
+    is_uninstall_dry_run && return 1
+    has_full_disk_access || return 1
+    _uninstall_tree_holds_system_protected_entry "$1"
 }
 
 # Remove files (handles symlinks, optional sudo).
@@ -754,6 +830,15 @@ remove_file_list() {
         mole_rc_timeout_or_signal "$validation_rc" && return "$validation_rc"
         if [[ $validation_rc -ne 0 ]]; then
             log_operation "${MOLE_CURRENT_COMMAND:-uninstall}" "SKIPPED" "$file" "${_MOLE_VALIDATION_REASON:-protected}"
+            continue
+        fi
+
+        local system_protected_rc=0
+        _uninstall_container_holds_system_protected_entry "$file" || system_protected_rc=$?
+        mole_rc_signal "$system_protected_rc" && return "$system_protected_rc"
+        if [[ $system_protected_rc -eq 0 ]]; then
+            log_operation "${MOLE_CURRENT_COMMAND:-uninstall}" "SKIPPED" "$file" "system protected"
+            _mole_record_uninstall_refusal "$file" "access-denied"
             continue
         fi
 
@@ -1781,7 +1866,10 @@ _uninstall_strip_version_suffix_into() {
     local _strip_value="$2"
     local version_suffixes="Nightly|Beta|Alpha|Dev|Canary|Preview|Insider|Edge|Stable|Release|RC|LTS"
     version_suffixes+="|Developer Edition|Technology Preview"
-    if [[ "$_strip_value" =~ ^(.+)[[:space:]]+(${version_suffixes})$ ]]; then
+    # A trailing release number too ("Alfred 4" is "Alfred", #2027). Broader
+    # than find_app_files, which also wants CFBundleName to agree, because here
+    # a wider match only keeps more of a survivor's data.
+    if [[ "$_strip_value" =~ ^(.+)[[:space:]]+(${version_suffixes}|[0-9]+)$ ]]; then
         _strip_value="${BASH_REMATCH[1]}"
     fi
     printf -v "$1" '%s' "$_strip_value"
@@ -2144,7 +2232,9 @@ _batch_scan_app_details_impl() {
         _batch_scan_stage="application size check"
         local app_size_kb="0"
         local app_size_rc=0
-        app_size_kb=$(get_path_size_kb "$app_path") || app_size_rc=$?
+        if ! mole_sizing_would_ask_for_app_data "$app_path"; then
+            app_size_kb=$(get_path_size_kb "$app_path") || app_size_rc=$?
+        fi
         mole_rc_timeout_or_signal "$app_size_rc" && return "$app_size_rc"
         [[ $app_size_rc -eq 0 && "$app_size_kb" =~ ^[0-9]+$ ]] || app_size_kb=0
         local preview_selector="" preview_selector_rc=0
@@ -2224,7 +2314,7 @@ _batch_scan_app_details_impl() {
                 _batch_scan_stage="system leftover scan"
                 local system_rc=0
                 system_files=$(find_app_system_files \
-                    "$bundle_id" "$discovery_app_name") || system_rc=$?
+                    "$bundle_id" "$discovery_app_name" "$app_path") || system_rc=$?
                 if mole_rc_timeout "$system_rc"; then
                     system_files=""
                     debug_log "System leftover scan timed out for $app_name"
@@ -2349,7 +2439,7 @@ _batch_preview_and_confirm() {
             fi
             local display_app_name
             display_app_name=$(_uninstall_display_text "$app_name")
-            echo -e "${BLUE}${ICON_CONFIRM}${NC} ${display_app_name}${brew_tag} ${GRAY}, ${app_size_display}${NC}"
+            echo -e "${BLUE}${ICON_CONFIRM}${NC} ${display_app_name}${brew_tag} ${GRAY}· ${app_size_display}${NC}"
 
             # Show detailed file list for ALL apps (brew casks leave user data behind)
             local system_files=$(decode_file_list "$encoded_system_files" "$app_name")
@@ -2392,15 +2482,31 @@ _batch_preview_and_confirm() {
                     kept_data=$(append_line "$kept_data" "$personal_path")
                 fi
             done
+            # The D key changes this choice, so its hint sits on the first
+            # personal-data heading rather than on a line of its own. Without
+            # a terminal there is no prompt to press it at.
+            local personal_hint=""
+            if [[ -t 0 || "${MOLE_TEST_MODE:-0}" == "1" ]]; then
+                personal_hint="${GRAY}, press ${NC}D${GRAY} to choose:${NC}"
+            fi
             if [[ -n "$removed_data" ]]; then
-                echo -e "\n${PURPLE_BOLD}Personal data to remove:${NC}"
+                if [[ -n "$personal_hint" ]]; then
+                    echo -e "\n${PURPLE_BOLD}Personal data to remove${NC}${personal_hint}"
+                    personal_hint=""
+                else
+                    echo -e "\n${PURPLE_BOLD}Personal data to remove:${NC}"
+                fi
                 _uninstall_print_preview_paths "$removed_data" "  ${GREEN}${ICON_SUCCESS}${NC} " || return $?
             fi
             if [[ -n "$kept_data" ]]; then
-                echo -e "\n${GRAY}Personal data kept:${NC}"
+                if [[ -n "$personal_hint" ]]; then
+                    echo -e "\n${GRAY}Personal data kept${NC}${personal_hint}"
+                else
+                    echo -e "\n${GRAY}Personal data kept:${NC}"
+                fi
                 while IFS= read -r personal_path; do
-                    local kept_display="$personal_path" tilde='~'
-                    kept_display="${kept_display/#$HOME/$tilde}"
+                    local kept_display
+                    kept_display=$(mole_tilde_path "$personal_path")
                     printf '  %b%s%b\n' "${GRAY}${ICON_REVIEW} " "$(mole_terminal_safe_text "$kept_display")" "$NC"
                 done <<< "$kept_data"
             fi
@@ -2418,7 +2524,6 @@ _batch_preview_and_confirm() {
         if [[ ${#running_apps[@]} -gt 0 ]]; then
             removal_note+=" ${YELLOW}[Running]${NC}"
         fi
-        [[ ${#_review_personal_paths[@]} -eq 0 ]] || echo -e "${GRAY}D${NC} choose personal data"
 
         # A read from a non-terminal fails and used to become an empty key,
         # which the case below treats as Enter: a script or agent could confirm
@@ -2465,6 +2570,10 @@ _batch_preview_and_confirm() {
             d | D)
                 [[ ${#_review_personal_paths[@]} -gt 0 ]] || return 2
                 _uninstall_choose_personal_data || return $?
+                # The picker restores the screen it left, preview and prompt
+                # included; start the redrawn plan on a clear screen so the
+                # stale one is not left above it.
+                [[ ! -t 1 ]] || clear_screen
                 continue
                 ;;
             "" | $'\n' | $'\r' | y | Y)
@@ -2517,9 +2626,6 @@ _batch_preview_and_confirm() {
 #         total_size_freed, brew_apps_removed,
 #         files_cleaned, total_items (the latter two via dynamic scope)
 _batch_execute_removals() {
-    # See format_uninstall_preview_path: literal ~ in a patsub replacement is
-    # tilde-expanded by bash 5.3+, so route it through a variable.
-    local tilde_display='~'
     local current_index=0
     for detail in "${app_details[@]}"; do
         current_index=$((current_index + 1))
@@ -2715,7 +2821,7 @@ _batch_execute_removals() {
             if [[ ${#app_details[@]} -gt 1 ]]; then
                 _phase_prefix="[$current_index/${#app_details[@]}] "
             fi
-            start_inline_spinner "${_phase_prefix}Removing ${app_name} (${_phase_size})..."
+            start_inline_spinner "${_phase_prefix}Removing $(_uninstall_display_text "$app_name") (${_phase_size})..."
         fi
 
         local used_brew_successfully=false
@@ -2732,6 +2838,13 @@ _batch_execute_removals() {
         fi
         if [[ -z "$reason" ]]; then
             if [[ "$is_brew_cask" == "true" && -n "$cask_name" ]]; then
+                # Homebrew and sudo write directly to the terminal. Stop the
+                # spinner before they do so neither can overwrite the other.
+                if [[ -t 1 ]]; then
+                    stop_inline_spinner
+                    [[ -t 2 ]] && printf '\r\033[2K' >&2
+                    printf '%s\n' "${_phase_prefix}Removing $(_uninstall_display_text "$app_name") (${_phase_size})..." >&2
+                fi
                 # Mole removes only the reviewed paths below. A cask zap can
                 # reach data that was not selected or even discovered.
                 # Use brew_uninstall_cask helper (handles env vars, timeout, verification)
@@ -2871,7 +2984,7 @@ _batch_execute_removals() {
                 if [[ ${#app_details[@]} -gt 1 ]]; then
                     _phase_prefix="[$current_index/${#app_details[@]}] "
                 fi
-                start_inline_spinner "${_phase_prefix}Cleaning files for ${app_name}..."
+                start_inline_spinner "${_phase_prefix}Cleaning files for $(_uninstall_display_text "$app_name")..."
             fi
             local related_remove_rc=0
             remove_file_list "$related_files" "false" \
@@ -2892,7 +3005,7 @@ _batch_execute_removals() {
             # path; the source paths that DID move to Trash are already gone
             # and would just produce stderr noise we discard.
             local leftover_kb=0
-            local -a leftover_paths=()
+            local -a leftover_paths=() leftover_sizable=()
             if ! is_uninstall_dry_run; then
                 while IFS= read -r _lf; do
                     [[ -n "$_lf" && -e "$_lf" ]] || continue
@@ -2908,13 +3021,15 @@ _batch_execute_removals() {
                         mole_rc_signal "$_stub_rc" && return "$_stub_rc"
                     fi
                     leftover_paths+=("$_lf")
+                    # Unmeasured in the total too, so nothing to subtract.
+                    mole_sizing_would_ask_for_app_data "$_lf" || leftover_sizable+=("$_lf")
                 done <<< "$related_files"
 
-                if [[ ${#leftover_paths[@]} -gt 0 ]]; then
+                if [[ ${#leftover_sizable[@]} -gt 0 ]]; then
                     local _du_output="" _du_total=""
                     local _du_rc=0
                     _du_output=$(LC_ALL=C run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
-                        du -skcP "${leftover_paths[@]}" 2> /dev/null) || _du_rc=$?
+                        du -skcP "${leftover_sizable[@]}" 2> /dev/null) || _du_rc=$?
                     mole_rc_timeout_or_signal "$_du_rc" && return "$_du_rc"
                     # An unreadable survivor can leave a valid partial total.
                     # Only accept du's final total, never a truncated path row.
@@ -2928,7 +3043,7 @@ _batch_execute_removals() {
 
             _batch_exec_stage="system file removal"
             if [[ -t 1 ]]; then
-                start_inline_spinner "${_phase_prefix}Cleaning system files for ${app_name}..."
+                start_inline_spinner "${_phase_prefix}Cleaning system files for $(_uninstall_display_text "$app_name")..."
             fi
             if [[ "$used_brew_successfully" == "true" ]]; then
                 local system_remove_rc=0
@@ -2983,7 +3098,7 @@ _batch_execute_removals() {
             # "Removed 1 app" line, so a standalone success line above the
             # box would just duplicate it.
             if [[ -t 1 && ${#app_details[@]} -gt 1 ]]; then
-                echo -e "${GREEN}${ICON_SUCCESS}${NC} [$current_index/${#app_details[@]}] ${app_name}"
+                echo -e "${GREEN}${ICON_SUCCESS}${NC} [$current_index/${#app_details[@]}] $(_uninstall_display_text "$app_name")"
             fi
 
             # Include retained ownership refusals from every removal pass once.
@@ -3036,10 +3151,10 @@ _batch_execute_removals() {
                             fi
                             ;;
                     esac
-                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $kept_label: ${_lpath/#$HOME/$tilde_display}"
+                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $kept_label: $(mole_tilde_path "$_lpath")"
                 done
                 if [[ $family_kept_count -eq 1 ]]; then
-                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $family_kept_label: ${family_kept_first/#$HOME/$tilde_display}"
+                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $family_kept_label: $(mole_tilde_path "$family_kept_first")"
                 elif [[ $family_kept_count -gt 1 ]]; then
                     echo -e "  ${YELLOW}${ICON_WARNING}${NC} $family_kept_label: $family_kept_count paths"
                 fi
@@ -3072,18 +3187,8 @@ _batch_execute_removals() {
             success_names+=("$app_name")
             success_dock_targets+=("$app_path|$bundle_id")
             # Check for orphaned system extensions (camera, network, endpoint security, etc.)
-            if mole_is_reverse_dns_bundle_id "$bundle_id" && [[ -d /Library/SystemExtensions ]]; then
-                local system_extension_path=""
-                local has_bundle_system_extension=false
-                while IFS= read -r -d '' system_extension_path; do
-                    if mole_name_starts_with_bundle_id_boundary "$system_extension_path" "$bundle_id"; then
-                        has_bundle_system_extension=true
-                        break
-                    fi
-                done < <(command find /Library/SystemExtensions -maxdepth 3 -name "*.systemextension" -print0 2> /dev/null)
-                if [[ "$has_bundle_system_extension" == "true" ]]; then
-                    system_extension_warning_apps+=("$app_name")
-                fi
+            if _uninstall_leaves_system_extension "$bundle_id"; then
+                system_extension_warning_apps+=("$app_name")
             fi
         else
             # Stop spinner before printing the failure line so the error
@@ -3091,9 +3196,9 @@ _batch_execute_removals() {
             [[ -t 1 ]] && stop_inline_spinner
             if [[ -t 1 ]]; then
                 if [[ ${#app_details[@]} -gt 1 ]]; then
-                    echo -e "${ICON_ERROR} [$current_index/${#app_details[@]}] ${app_name} ${GRAY}, $reason${NC}"
+                    echo -e "${ICON_ERROR} [$current_index/${#app_details[@]}] $(_uninstall_display_text "$app_name")${GRAY}, $reason${NC}"
                 else
-                    echo -e "${ICON_ERROR} ${app_name} failed: $reason"
+                    echo -e "${ICON_ERROR} $(_uninstall_display_text "$app_name") failed: $reason"
                 fi
                 if [[ -n "${suggestion:-}" ]]; then
                     echo -e "${GRAY}   ${ICON_REVIEW} ${suggestion}${NC}"
@@ -3129,7 +3234,12 @@ _batch_render_summary() {
             success_line="Would remove ${success_count} ${success_text}"
         fi
         if [[ -n "$freed_display" ]]; then
-            if is_uninstall_dry_run; then
+            if [[ "${MOLE_DELETE_MODE:-permanent}" == "trash" ]]; then
+                # Bytes in the Trash are not free until it is emptied, so a
+                # Trash run states the size without claiming it was freed.
+                # Mole Mac made the same correction (uninstall.summary.freed).
+                success_line+=" · ${GREEN}${freed_display}${NC}"
+            elif is_uninstall_dry_run; then
                 success_line+=", would free ${GREEN}${freed_display}${NC}"
             else
                 success_line+=", freed ${GREEN}${freed_display}${NC}"
@@ -3180,7 +3290,8 @@ _batch_render_summary() {
 
         local failed_names=()
         for item in "${failed_items[@]}"; do
-            local name=${item%%:*}
+            local name
+            name=$(_uninstall_display_text "${item%%:*}")
             failed_names+=("$name")
         done
         local failed_list="${failed_names[*]}"
@@ -3238,11 +3349,11 @@ _batch_render_summary() {
         local idx
         for ((idx = 0; idx < ${#system_extension_warning_apps[@]}; idx++)); do
             [[ $idx -gt 0 ]] && ext_list+=", "
-            ext_list+="${system_extension_warning_apps[idx]}"
+            ext_list+="$(_uninstall_display_text "${system_extension_warning_apps[idx]}")"
         done
 
         summary_details+=("${ICON_REVIEW} System extensions may remain after removal: ${YELLOW}${ext_list}${NC}")
-        summary_details+=("${GRAY}${ICON_SUBLIST}${NC} Check ${GRAY}System Settings > General > Login Items & Extensions${NC} to remove leftover extensions")
+        summary_details+=("${GRAY}${ICON_REVIEW}${NC} Check ${GRAY}System Settings > General > Login Items & Extensions${NC} to remove leftover extensions")
     fi
 
     if [[ ${#background_items_warning_apps[@]} -gt 0 ]]; then
@@ -3265,7 +3376,7 @@ _batch_render_summary() {
         done
 
         summary_details+=("${ICON_REVIEW} Still running during uninstall, files removed but process kept alive: ${YELLOW}${running_list}${NC}")
-        summary_details+=("${GRAY}${ICON_SUBLIST}${NC} Quit the app to free its in-memory copy; reinstalling before quitting may behave oddly")
+        summary_details+=("${GRAY}${ICON_REVIEW}${NC} Quit the app to free its in-memory copy; reinstalling before quitting may behave oddly")
     fi
 
     local title="Uninstall complete"
@@ -3297,6 +3408,20 @@ _batch_log_brew_autoremove() {
         [[ "$keg" == /* ]] || continue
         log_operation "${MOLE_CURRENT_COMMAND:-uninstall}" "REMOVED" "$keg" "brew autoremove"
     done <<< "$output"
+}
+
+# An app's system extension outlives the app: macOS keeps it activated under
+# /Library/SystemExtensions/<UUID>/ until it is removed in System Settings or
+# with systemextensionsctl, and Mole only says so. Driver extensions end in
+# .dext, not .systemextension: Logitech G HUB's HID filter and audio override
+# stayed activated with no warning (#2131).
+_uninstall_leaves_system_extension() {
+    local bundle_id="$1" root="${2:-/Library/SystemExtensions}" extension_path=""
+    mole_is_reverse_dns_bundle_id "$bundle_id" && [[ -d "$root" ]] || return 1
+    while IFS= read -r -d '' extension_path; do
+        mole_name_starts_with_bundle_id_boundary "$extension_path" "$bundle_id" && return 0
+    done < <(command find "$root" -maxdepth 3 \( -name "*.systemextension" -o -name "*.dext" \) -print0 2> /dev/null)
+    return 1
 }
 
 batch_uninstall_applications() {
@@ -3528,5 +3653,8 @@ batch_uninstall_applications() {
     unset -f _restore_uninstall_traps
 
     total_size_cleaned=$((total_size_cleaned + total_size_freed))
+    # Callers turn this into the exit status, so a script that runs
+    # `mo uninstall` sees a failed app (Mole CLI (Windows) exits 1 the same way).
+    MOLE_UNINSTALL_FAILED_APPS=$((${MOLE_UNINSTALL_FAILED_APPS:-0} + failed_count))
     unset failed_items
 }

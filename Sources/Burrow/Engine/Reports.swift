@@ -24,6 +24,8 @@ struct SectionReport {
     var notes: [String] = []
     var sections: [ReportSection] = []
     var summary: [String] = []
+    /// Mole reached its closing summary, so the report is whole even if one task exited 1.
+    var complete = false
 
     /// Sum of the rows. Rows overlap (a cache folder and a cache inside it), so this is only a
     /// running figure while Mole scans; `total` is what a clean frees.
@@ -51,16 +53,30 @@ struct SectionReport {
         var report = SectionReport()
         var inSummary = false
         for line in TerminalText.lines(output) {
-            if line.hasPrefix("====") { inSummary.toggle(); continue }
+            if line.hasPrefix("====") {
+                if inSummary, !report.summary.isEmpty { report.complete = true }
+                inSummary.toggle()
+                continue
+            }
             if inSummary {
                 report.summary.append(line)
-                // "Potential space: 11.27GB+ | Items: 622 | Categories: 6"
+                // "Potential space: 11.27GB+ | Items: 622 | Categories: 6" (V1.65)
+                // or "Potential space: 11.27GB+ · 622 items" (V1.76)
                 if line.hasPrefix("Potential space:") {
                     for part in line.components(separatedBy: " | ") {
                         let value = part.components(separatedBy: ": ").last ?? ""
                         if part.hasPrefix("Potential space") {
-                            report.potential = ByteSize.first(in: value)
-                            report.potentialIsLowerBound = value.hasSuffix("+")
+                            let pieces = value.components(separatedBy: " · ")
+                            let first = pieces[0].trimmingCharacters(in: .whitespaces)
+                            report.potential = ByteSize.first(in: first)
+                            report.potentialIsLowerBound = first.hasSuffix("+")
+                            for extra in pieces.dropFirst() {
+                                let trimmed = extra.trimmingCharacters(in: .whitespaces)
+                                if trimmed.hasSuffix(" item") || trimmed.hasSuffix(" items"),
+                                   let count = trimmed.split(separator: " ").first.flatMap({ Int($0) }) {
+                                    report.itemCount = count
+                                }
+                            }
                         } else if part.hasPrefix("Items") {
                             report.itemCount = Int(value)
                         } else if part.hasPrefix("Categories") {
@@ -78,7 +94,7 @@ struct SectionReport {
             guard let icon = line.first else { continue }
             let kind: ReportItem.Kind
             switch icon {
-            case "→": kind = .action
+            case "→", "○": kind = .action
             case "⊙": kind = .info
             case "◎": kind = .skipped
             case "✓": kind = .ok
@@ -361,9 +377,9 @@ struct RunProgress: Equatable {
     }
 
     private static let counter = try! NSRegularExpression(pattern: "^\\[([0-9]+)/([0-9]+)\\]\\s*")
-    /// Mole's closing totals: slim and uninstall ("Slimmed 2 apps, freed 1.2GB"), clean, purge.
+    /// Mole's closing totals: slim and uninstall ("Slimmed 2 apps, freed 1.2GB", "Removed 2 apps · 1.2GB"), clean ("Removed: 1.5GB"), purge.
     private static let summary = try! NSRegularExpression(
-        pattern: "^(?:(?:Slimmed|Removed|Uninstalled|Would remove) [^:]*?, (?:freed|would free)|Tracked cleanup:|Estimated space freed:|Space freed:)\\s*([0-9.]+\\s?(?:TB|GB|MB|KB|B))",
+        pattern: "^(?:(?:Slimmed|Removed|Uninstalled|Would remove) [^:]*?(?:, (?:freed|would free)| ·)|Removed:|Tracked cleanup:|Estimated space freed:|Space freed:)\\s*([0-9.]+\\s?(?:TB|GB|MB|KB|B))",
         options: .caseInsensitive)
     /// The closing line of a run over apps, with or without a size: every listed app it did not report failed is done.
     private static let closing = try! NSRegularExpression(pattern: "^(?:Slimmed|Removed|Uninstalled|Would remove) ([0-9]+) apps?\\b")
@@ -405,8 +421,8 @@ struct RunProgress: Equatable {
             }
             // Mole redraws the list when its personal-data choice changes: the new list replaces the old.
             if line == "Files to be removed:" { reviewing = true; p.review.removeAll(); continue }
-            if line == "Personal data to remove:" { reviewing = true; group = "Personal data"; continue }
-            if line == "Personal data kept:" { reviewing = false; continue }
+            if line.hasPrefix("Personal data to remove") { reviewing = true; group = "Personal data"; continue }
+            if line.hasPrefix("Personal data kept") { reviewing = false; continue }
             if p.steps.isEmpty, let m = matched.firstMatch(in: line, range: ns),
                let n = Range(m.range(at: 1), in: line), let s = Range(m.range(at: 2), in: line), let l = Range(m.range(at: 3), in: line) {
                 p.plan(String(line[n]), bytes: ByteSize.first(in: String(line[s])), detail: "Last used \(line[l])")
@@ -417,7 +433,7 @@ struct RunProgress: Equatable {
                 // "◎ Slack , 212MB" opens an app's group; "✓ ~/Library/Caches/com.slack , 1MB" is one of its files,
                 // "◎ System: /Library/…" one that needs the admin password.
                 let (text, size) = nameAndSize(body)
-                if icon == "◎", let header = body.range(of: " , ", options: .backwards), !body.contains(":") {
+                if icon == "◎", let header = body.range(of: " · ", options: .backwards) ?? body.range(of: " , ", options: .backwards), !body.contains(":") {
                     // "◎ Firefox [Brew] , 210MB", "◎ Steam , N/A (Steam-managed)": the app is named as in the match list.
                     var app = String(body[..<header.lowerBound]).trimmingCharacters(in: .whitespaces)
                     if app.hasSuffix(" [Brew]") { app.removeLast(7) }
@@ -510,10 +526,15 @@ struct RunProgress: Equatable {
         }
     }
 
-    /// "Slack , 212MB" → ("Slack", "212MB"); the size follows the last comma.
+    /// "Slack · 212MB" or "Slack , 212MB" → ("Slack", "212MB"); the size follows the last separator.
     private static func nameAndSize(_ s: String) -> (String, String) {
-        guard let comma = s.range(of: ",", options: .backwards), ByteSize.first(in: String(s[comma.upperBound...])) != nil else { return (s, "") }
-        return (s[..<comma.lowerBound].trimmingCharacters(in: .whitespaces), String(s[comma.upperBound...]))
+        for sep in [" · ", ","] {
+            if let r = s.range(of: sep, options: .backwards),
+               ByteSize.first(in: String(s[r.upperBound...])) != nil {
+                return (s[..<r.lowerBound].trimmingCharacters(in: .whitespaces), String(s[r.upperBound...]))
+            }
+        }
+        return (s, "")
     }
 
     /// Takes a leading "[2/5] " off and returns its numbers.

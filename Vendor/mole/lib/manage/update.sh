@@ -456,6 +456,7 @@ _update_print_verified_success() {
         printf '\n%s\n\n' "${GREEN}${ICON_SUCCESS}${NC} Updated to ${success_label}"
     else
         printf '\n%s\n\n' "${GREEN}${ICON_SUCCESS}${NC} Updated to ${success_label}, ${_MOLE_UPDATE_VERIFIED_VERSION}"
+        mole_print_release_highlights "${_MOLE_UPDATE_VERIFIED_VERSION:-}"
     fi
 }
 
@@ -855,8 +856,9 @@ get_latest_commit_from_github() {
         response=$(wget --timeout="${MOLE_LOOKUP_MAX_TIME:-3}" --tries=1 -qO- \
             "https://api.github.com/repos/tw93/mole/commits/main" 2> /dev/null || true)
     fi
-    sha=$(printf '%s\n' "$response" |
-        grep '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40\}"' | head -1 | sed -E 's/.*"sha"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/') || sha=""
+    # Read the whole response: head can SIGPIPE a large commit's file list,
+    # causing pipefail to discard a valid SHA before the fallback decision.
+    sha=$(/usr/bin/plutil -extract sha raw -o - - <<< "$response" 2> /dev/null) || sha=""
     if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
         printf '%s\n' "$sha"
         return 0
@@ -1035,6 +1037,10 @@ run_mole_command() {
             --json | -json | --json=* | -json=* | --ndjson | --watch | -watch | --watch=* | -watch=* | --help | -h | --version | -V | --list | --list=*) exec "$@" ;;
         esac
     done
+    # OSC 7501 (#2072): name Mole to the terminal for the whole interactive run.
+    # A terminal drops a working record when the process exits, so no clear;
+    # clean then reports its own finer states.
+    mole_report_program_status working
     # Without perl, or with a target bash cannot launch (missing, not
     # executable, or a #! line naming a missing interpreter), run the plain
     # exec: bash then prints its own error and returns its own status, exactly
@@ -1502,10 +1508,12 @@ update_mole() (
             fi
             printf '%s\n\n' "${GREEN}${ICON_SUCCESS}${NC} Updated to ${success_label}, ${new_version:-unknown}"
             log_operation "update" "REBUILT" "${mole_path:-mole}" "updated to ${new_version:-unknown}"
+            [[ "$nightly_update" == "true" ]] || mole_print_release_highlights "${new_version:-}"
         else
             printf '\n'
             if printf '%s\n' "$output" | grep -q "Updated to latest version"; then
                 log_operation "update" "REBUILT" "${mole_path:-mole}" "updated to ${fallback_version:-unknown}"
+                [[ "$nightly_update" == "true" ]] || mole_print_release_highlights "${fallback_version:-}"
             fi
         fi
     }

@@ -154,7 +154,7 @@ final class Scan<Report>: ObservableObject {
         let text = TerminalText.visible(line)
         if text.hasPrefix("➤") {
             section = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
-        } else if progressFile == nil, let first = text.first, "→✓⊙◎".contains(first) {
+        } else if progressFile == nil, let first = text.first, "→○✓⊙◎".contains(first) {
             // With a progress file, that file alone says where Mole is (no flicker between two sources).
             status = Self.describe(text)
         }

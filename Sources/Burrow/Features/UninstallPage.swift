@@ -172,7 +172,11 @@ struct UninstallPage: View {
     }
 
     private var names: [String] { chosen.map(\.uninstall_name) }
-    private var flags: [String] { (withData ? ["--with-data"] : []) + (permanent ? ["--permanent"] : []) }
+    static func uninstallFlags(withData: Bool, permanent: Bool) -> [String] {
+        [withData ? "--with-data" : "--keep-data"] + (permanent ? ["--permanent"] : [])
+    }
+
+    private var flags: [String] { Self.uninstallFlags(withData: withData, permanent: permanent) }
 
     private func askToUninstall() {
         confirm = .init(title: "Uninstall \(chosen.count) app\(chosen.count == 1 ? "" : "s")?",
